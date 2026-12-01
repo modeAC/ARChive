@@ -1,0 +1,60 @@
+{% macro passage_options() -%}
+<option value="merged"{% if settings.chat_passage_mode == "merged" %} selected{% endif %}>Top {{ settings.evidence_chunks }} overall · merge consecutive chunks</option>
+<option value="ranked"{% if settings.chat_passage_mode == "ranked" %} selected{% endif %}>Top {{ settings.ranked_per_document }} per document</option>
+<option value="neighbors"{% if settings.chat_passage_mode == "neighbors" %} selected{% endif %}>Best match + {{ settings.neighbor_radius }} neighbors each side</option>
+<option value="best"{% if settings.chat_passage_mode == "best" %} selected{% endif %}>Best match only</option>
+{%- endmacro %}
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ARChive · Document workspace</title><link rel="icon" href="/static/archive-mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/archive.css"><script defer src="/static/archive.js"></script></head>
+<body>
+<a class="skip" href="#workspace">Skip to workspace</a>
+<header><div class="brand"><img class="mark" src="/static/archive-mark.svg" alt="" width="32" height="32"> ARChive</div>
+<span id="modelStatus" role="status">Checking chat model…</span><nav aria-label="Workspace">
+<button data-view="search" aria-current="page">Search</button><button data-view="chat">Chat</button><button data-view="import">Import</button>
+</nav></header>
+<main id="workspace" tabindex="-1">
+<aside class="catalogue" aria-label="Collection">
+  <details id="collectionPanel" open>
+    <summary class="section-head"><span class="collection-title">Collection</span><span id="libraryCount"></span></summary>
+    <div id="library"></div>
+  </details>
+</aside>
+<div class="workbench">
+<section id="search">
+<h1>Search</h1>
+<form id="searchForm"><label for="query">Search query</label>
+<div class="entry"><input id="query" placeholder="Describe a document or enter keywords"><button class="primary">Search</button></div>
+<fieldset><legend>Search mode</legend>
+<label><input type="radio" name="mode" value="vector" checked> By meaning</label>
+<label><input type="radio" name="mode" value="fts"> By keyword</label>
+<label><input type="radio" name="mode" value="agent"> Ask agent</label></fieldset>
+<details class="options"><summary>Document filters<span id="filterCount"></span></summary><div class="search-options" id="documentFilters">
+<label>File name <input name="filename"></label><label>Path contains <input name="path"></label>
+<label>Language code <input name="language" placeholder="e.g. uk"></label>
+<label>Created from <input name="created_from" type="date"></label><label>Created before <input name="created_before" type="date"></label>
+<label>Modified from <input name="modified_from" type="date"></label><label>Modified before <input name="modified_before" type="date"></label>
+</div></details>
+<details class="options"><summary>Search options</summary><div class="search-options">
+<label>Maximum documents <input id="maxDocs" type="number" min="1" max="{{ settings.web_result_cap }}" value="{{ settings.result_limit }}" required></label>
+<label>Minimum vector similarity <input id="similarity" type="number" min="-1" max="1" step="any" placeholder="Off" aria-describedby="similarityHelp"></label>
+<label id="agentPassagesLabel" hidden>Answer passages <select id="agentPassages">{{ passage_options() }}</select></label>
+<label id="agentQuotesLabel" hidden><input type="checkbox" id="agentQuotes"> Exact quote lookup (experimental)</label>
+</div><p class="hint" id="similarityHelp">Cosine similarity ranges from −1 to 1. Higher values require a closer vector match. Leave blank to include all scores.</p></details></form>
+<p class="status" id="searchStatus" role="status"></p>
+<div id="results"></div>
+</section>
+<section id="chat" hidden><h1>Chat</h1>
+<div class="chat-tools"><button id="reset">New conversation</button></div>
+<div id="turns"></div><form id="chatForm"><details class="options"><summary>Answer options</summary><div class="search-options"><label>Answer passages <select id="chatPassages">{{ passage_options() }}</select></label><label><input type="checkbox" id="chatQuotes"> Exact quote lookup (experimental)</label></div></details><label for="question">Your message</label>
+<div class="entry"><textarea id="question" rows="2" placeholder="Ask about your documents" required></textarea><button class="primary">Send</button></div></form><p id="chatStatus" role="status"></p></section>
+<section id="import" hidden><h1>Import</h1>
+<form id="importForm"><label for="path">File or folder path on this Mac</label>
+<div class="entry"><input id="path" placeholder="~/Documents/Archive" required><button class="primary">Import</button></div>
+<p class="hint">PDF, DOCX, Markdown and text. Folders include subfolders.</p></form>
+<progress id="importProgress" hidden aria-label="Indexing progress"></progress><p id="importStatus" role="status"></p><div id="importFiles" class="rows"></div></section>
+</div>
+
+</main>
+<dialog id="reader" aria-labelledby="readerName"><header><h2 id="readerName"></h2><button id="closeReader" autofocus>Close ×</button></header><article><div id="readerPath" class="result-path"></div><a id="original" target="_blank" rel="noopener">Open original ↗</a><div id="passages"></div></article></dialog>
+</body></html>
