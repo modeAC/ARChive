@@ -1,5 +1,7 @@
 # ARChive
 
+[![ARChive. Find documents from a half-remembered detail. Open source.](docs/assets/archive-readme.png)](https://github.com/modeAC/ARChive)
+
 ARChive is a local document archive for finding a file from a vague recollection, looking up an exact identifier, or asking a question about indexed passages. It runs on Apple Silicon with Flask, Docling, LanceDB, and an optional MLX chat server.
 
 **Project status:** This is a first draft. You can import documents, search them, and open the passages cited in chat. The next goals are to carry file filters through follow-up questions and speed up repeat imports.
