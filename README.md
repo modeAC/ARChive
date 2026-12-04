@@ -4,7 +4,7 @@
 
 ARChive is a local document archive for finding a file from a vague recollection, looking up an exact identifier, or asking a question about indexed passages. It runs on Apple Silicon with Flask, Docling, LanceDB, and an optional MLX chat server.
 
-**Project status:** This is a first draft. You can import documents, search them, and open the passages cited in chat. The next goals are to carry file filters through follow-up questions and speed up repeat imports.
+**Project status:** This is a first draft. You can import documents, search them, and open the passages cited in chat. Chat can carry a file selection through follow-up questions. The next goal is to speed up repeat imports.
 
 ## Run it on macOS
 
@@ -27,6 +27,10 @@ For **Agent** and **Chat**, start the model server in a second terminal from the
 source .venv/bin/activate
 python -m mlx_lm server --model mlx-community/Qwen3-1.7B-4bit --host 127.0.0.1 --port 8080
 ```
+
+Agent search and chat can count or list indexed documents by filename, folder, language, and creation or modification date. Try “List English filenames containing 'css'” or “Count files modified before 2026-01-12.” The local model selects the catalog tool for file metadata and the vector tool for document contents. Catalog lookups accept filename fragments, complete filenames, file extensions, folders, languages, and date ranges. Counts include all matches inside the active document filters. Lists show up to **Maximum documents**. Continue with “Of those, how many have 'guide' in their filename?” to refine the same selection.
+
+After a file list, ask “What do those files say about installation?” to search every match, including files beyond the display limit. Further questions about that selection keep its scope. “Switch to Ukrainian instead” replaces the language while retaining the filename and original UI restrictions. “Start over” begins a search within the current UI filters.
 
 Agent search starts a new lookup. **Continue in chat** carries the results into a conversation. For an ordinary query, merged chat scores up to twenty cosine candidates using filename overlap, reranks the best ten against the question, and sends up to five chunks to the answer step. Use the passage selector to try the best match alone, the top chunks per file, or a match with neighbors. **Exact quote lookup** displays the verified excerpt for factual lookups. A CLI example runs against the same database and model server with `python prototype.py`.
 
@@ -57,7 +61,7 @@ The first lookup returns up to ten FTS hits, which can come from the same file. 
 |---|---|---|
 | Implemented | Local ingest and reader | Four file formats, contextual embeddings, catalog metadata, indexed passages and original-file access |
 | Implemented | Search and cited chat | Vector search, FTS fallback, explicit metadata filters, reusable conversations and chunk-level citation checks |
-| Next | Metadata-aware agent | Recognize file, language and date constraints in conversation and carry them through follow-ups |
+| Implemented | Metadata-aware agent | Catalog counts and file lists, scoped refinements, and passage lookup for explicitly referenced catalog results |
 | Next | Faster imports | Profile conversion, embedding and writes, then avoid redundant processing on re-import |
 | Planned | Stronger evidence and faster answers | Expand held-out household cases and measure which answer retries recover correct facts |
 | Later | Summaries and portability | Evaluate import-time summaries and a second inference backend |

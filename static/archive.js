@@ -207,6 +207,40 @@ function groupedResults(hits) {
     return group;
   });
 }
+function agentAnswer(turn) {
+  if (!turn.catalog) return turn.answer;
+  const {total} = turn.catalog;
+  const matches = total + (total === 1 ? " matching document" : " matching documents");
+  return matches;
+}
+function catalogReferences(catalog) {
+  if (!catalog.documents.length) return [];
+  const refs = node("div", undefined, "catalog-references");
+  refs.setAttribute("role", "group");
+  refs.setAttribute("aria-label", "Matching files");
+  const fileButton = doc => {
+    const duplicate = catalog.documents.some(other => other.path !== doc.path && other.filename === doc.filename);
+    const label = duplicate ? doc.path : doc.filename || nameOf(doc.path);
+    const button = node("button", label, "source");
+    button.type = "button";
+    button.title = doc.path;
+    button.setAttribute("aria-label", "Open " + doc.path);
+    button.onclick = () => read(doc.path);
+    return button;
+  };
+  const visible = catalog.op === "count" ? 1 : 3;
+  refs.append(...catalog.documents.slice(0, visible).map(fileButton));
+  const rest = catalog.documents.slice(visible);
+  if (rest.length) {
+    const more = node("details");
+    more.append(node("summary", "Show more files (" + rest.length + ")"), ...rest.map(fileButton));
+    refs.append(more);
+  }
+  if (catalog.documents.length < catalog.total) {
+    refs.append(node("small", "References limited to " + catalog.documents.length + " of " + catalog.total + " matches."));
+  }
+  return [refs];
+}
 function citationButton(citation) {
   const b = node("button", nameOf(citation.path) + " · " + citation.chunk_id, "source");
   b.onclick = () => read(citation.path, [citation.chunk_id]);
@@ -230,15 +264,41 @@ function chatQuestion(text) {
   question.append(node("h3", "You"), node("p", text));
   return question;
 }
+function searchDetails(turn) {
+  const details = node("details", undefined, "search-details");
+  details.append(node("summary", "Search details"));
+  const labels = {
+    vector_search: "Semantic search over document chunks",
+    keyword_search: "Full-text keyword search over document chunks",
+    search_documents: turn.catalog?.op === "count" ? "Metadata search · Count files" : "Metadata search · List files"
+  };
+  for (const tool of turn.search_tools) {
+    const line = node("div", undefined, "search-step");
+    line.append(node("span", labels[tool] || "Search tool"), node("code", tool));
+    details.append(line);
+  }
+  if (!turn.search_tools.length) details.append(node("p", "No new search ran for this reply."));
+  if (turn.catalog) {
+    const criteria = [...(turn.catalog.within || []), turn.catalog.filters || {}];
+    for (const filters of criteria) {
+      for (const [key, value] of Object.entries(filters)) {
+        details.append(node("div", key.replaceAll("_", " ") + " = " + value));
+      }
+    }
+  }
+  return details;
+}
 function renderTurns(turns) {
   resetChat.disabled = !turns.length;
   $("turns").replaceChildren();
   for (const turn of turns) {
     const block = node("div", undefined, "turn");
     const answer = node("div", undefined, "answer");
-    answer.append(node("h3", "ARChive"), node("p", turn.answer));
+    answer.append(node("h3", "ARChive"), node("p", agentAnswer(turn)));
     block.append(chatQuestion(turn.query), answer);
     if (turn.citation) block.append(citationButton(turn.citation));
+    if (turn.catalog) block.append(...catalogReferences(turn.catalog));
+    if (turn.search_tools) block.append(searchDetails(turn));
     block.append(...groupedResults(turn.hits));
     $("turns").append(block);
   }
@@ -272,13 +332,15 @@ for (const radio of document.querySelectorAll("[name=mode]")) {
 }
 submit("searchForm","searchStatus",async () => {
   const started = performance.now();
-  function showTiming(count, label) {
+  function showTiming(count, label, shown = count) {
     const ms = performance.now() - started;
     const duration = ms < 1000 ? Math.round(ms) + " ms" : (ms / 1000).toFixed(2) + " s";
-    $("searchStatus").textContent = `${count} ${count === 1 ? "document" : "documents"} · ${label} · ${duration}`;
+    const prefix = shown < count ? `Showing ${shown} of ` : "";
+    $("searchStatus").textContent = `${prefix}${count} ${count === 1 ? "document" : "documents"} · ${label} · ${duration}`;
   }
 
   const mode = document.querySelector("[name=mode]:checked").value;
+  const maxDocs = $("maxDocs").valueAsNumber;
   $("results").replaceChildren();
   $("searchStatus").textContent = "Searching…";
   const filters = {};
@@ -288,8 +350,9 @@ submit("searchForm","searchStatus",async () => {
   if (!$("query").value.trim()) {
     if (!Object.keys(filters).length) throw Error("Enter a query or a document filter.");
     const docs = await api("/api/documents?" + new URLSearchParams(filters));
-    $("results").append(...docs.map(row));
-    showTiming(docs.length, "Metadata");
+    const visible = docs.slice(0, maxDocs);
+    $("results").append(...visible.map(row));
+    showTiming(docs.length, "Metadata", visible.length);
     return;
   }
 
@@ -297,19 +360,20 @@ submit("searchForm","searchStatus",async () => {
   const passageMode = $("agentPassages").value;
   const result = await api("/api/search", {
     passage_mode: passageMode, verified_quotes: verified,
-    query: $("query").value, mode, filters, include_excerpts: true, max_documents: $("maxDocs").valueAsNumber,
+    query: $("query").value, mode, filters, include_excerpts: true, max_documents: maxDocs,
     min_similarity: mode === "fts" || !$("similarity").value ? null : $("similarity").valueAsNumber
   });
 
-  const count = new Set(result.hits.map(hit => hit.path)).size;
+  const count = result.catalog?.total ?? new Set(result.hits.map(hit => hit.path)).size;
   if (mode === "agent") {
     const next = node("button","Continue in chat →");
     next.onclick = async () => {
       try { renderTurns(await api("/api/conversation",{action:"continue", search_id:result.search_id})); $("chatPassages").value = passageMode; $("chatQuotes").checked = verified; show("chat"); next.disabled = true; }
       catch (e) { $("searchStatus").textContent = e.message; }
     };
-    $("results").append(node("h2","Answer"), node("p",result.answer,"answer"));
+    $("results").append(node("h2","Answer"), node("p",agentAnswer(result),"answer"));
     if (result.citation) $("results").append(citationButton(result.citation));
+    if (result.catalog) $("results").append(...catalogReferences(result.catalog));
     $("results").append(next);
   }
   $("results").append(...groupedResults(result.hits));

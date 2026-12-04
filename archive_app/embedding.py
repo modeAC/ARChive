@@ -1,4 +1,5 @@
 import os
+from functools import cached_property
 
 from config import config
 
@@ -42,12 +43,17 @@ def chunk_document(
 
 
 class Embedder:
-    def __init__(self):
-        from docling.document_converter import DocumentConverter
+    @cached_property
+    def model(self):
         from sentence_transformers import SentenceTransformer
 
-        self.model = SentenceTransformer(config.embedding_model)
-        self.converter = DocumentConverter()
+        return SentenceTransformer(config.embedding_model)
+
+    @cached_property
+    def converter(self):
+        from docling.document_converter import DocumentConverter
+
+        return DocumentConverter()
 
     def process_query(self, queries):
         return self.model.encode(queries, prompt_name="query")

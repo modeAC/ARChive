@@ -1,0 +1,132 @@
+"""Hand-written labels. Expected IDs come from the fixture ledger, never a search call."""
+from .fixture import ROWS
+
+ALL = "".join(ROWS)
+PDF = "abcefghlmnotwxy"
+FRENCH = "gijvx"
+GERMAN = "fkqtw"
+ENGLISH = "adhuyz"
+
+
+def case(key, prompt, gold, *, prior=None, allowed=None, cap=50, split="control", **args):
+    return dict(key=key, prompt=prompt, gold=gold, prior=prior, allowed=allowed, cap=cap,
+                split=split, args={"op": "list", **args})
+
+
+CASES = [
+    case("all", "Count every file, including files with unknown metadata.", ALL, op="count", cap=2),
+    case("no-match", "List filenames containing azimuth.", "", filename="azimuth"),
+    case("fragment", "Count filenames containing LEDG.", "fgh", op="count", filename="LEDG"),
+    case("punctuation", "List filenames containing the literal O'Brien_100%.", "i", filename="O'Brien_100%"),
+    case("unicode-fragment", "Find filenames containing графік.", "pq", filename="графік"),
+    case("basename-only", "List filenames containing Spanish.", "", filename="Spanish"),
+    case("duplicate", "List all copies named Tax Ledger.pdf.", "fgh", exact_filename="Tax Ledger.pdf"),
+    case("exact-conflict-dev", "Locate the file named exactly Harbor  - Audit (2).PDF.", "a",
+         exact_filename="Harbor  - Audit (2).PDF", split="development"),
+    case("exact-conflict-held", "Locate the file named exactly Report A - B.pdf.", "o",
+         exact_filename="Report A - B.pdf", split="holdout"),
+    case("exact-spacing-control", "Locate Harbor - Audit (3).pdf.", "c", exact_filename="Harbor - Audit (3).pdf"),
+    case("exact-collision-no-verbatim", "Locate Harbor   -  Audit  (2).pdf.", "ab",
+         exact_filename="Harbor   -  Audit  (2).pdf"),
+    case("exact-version", "Locate Harbor - Audit (4).pdf.", "", exact_filename="Harbor - Audit (4).pdf"),
+    case("exact-scope", "Within es, locate Harbor  - Audit (2).pdf.", "b",
+         exact_filename="Harbor  - Audit (2).pdf", allowed="bdt"),
+    case("pdf", "Count PDFs.", PDF, op="count", extension=".PDF"),
+    case("not-true-suffix", "List names containing .pdf.", PDF+"d", filename=".pdf"),
+    case("txt", "Count text files.", "drs", op="count", extension="txt"),
+    case("last-suffix", "List files ending in .gz.", "v", extension="gz"),
+    case("spanish-folder", "List files in the literal Spanish folder.", "acu", folder="Spanish", cap=1),
+    case("spanish-language", "Count Spanish-language files.", "beo", op="count", language="Spanish"),
+    case("german-language", "Count German-language files.", GERMAN, op="count", language="DE_de"),
+    case("english-language", "Count English-language files.", ENGLISH, op="count", language="en"),
+    case("french-language", "Count French-language files.", FRENCH, op="count", language="fr"),
+    case("parent-component", "List files in the tax folder, including subdirectories.", "k", folder="tax"),
+    case("windows", "List files in the plans folder.", "w", folder="/PLANS/"),
+    case("path-substring", "List paths containing the literal string tax.", "efghklm", path="tax"),
+    case("missing-no-language", "Locate unknown.txt with unrestricted language.", "r", exact_filename="unknown.txt"),
+    case("missing-language-excluded", "Find English-language files named unknown.txt.", "", language="en",
+         exact_filename="unknown.txt"),
+    case("missing-date-excluded", "List files named unknown.txt created from 2000.", "",
+         exact_filename="unknown.txt", created_from="2000-01-01"),
+    case("created-midnight", "List files created March 1, 2024 UTC.", "bcd",
+         created_from="2024-03-01", created_before="2024-03-02"),
+    case("before-midnight", "Count creations before March 1, 2024 UTC.", "a", op="count", created_before="2024-03-01"),
+    case("microsecond", "List creations at exactly midnight March 1, UTC (one-microsecond window).", "b",
+         created_from="2024-03-01T00:00:00Z", created_before="2024-03-01T00:00:00.000001Z"),
+    case("positive-offset", "Count March 1 02:00 to March 2 02:00 at UTC+02, end exclusive.", "bcd",
+         op="count", created_from="2024-03-01T02:00:00+02:00", created_before="2024-03-02T02:00:00+02:00"),
+    case("negative-offset", "List files modified March 1 UTC, using UTC-05 bounds.", "bcg",
+         modified_from="2024-02-29T19:00:00-05:00", modified_before="2024-03-01T19:00:00-05:00"),
+    case("equal-bounds", "Count files in an empty time interval.", "", op="count",
+         created_from="2024-03-01", created_before="2024-03-01"),
+    case("cross-time", "List March 1 creations modified strictly before March 1 UTC.", "d",
+         created_from="2024-03-01", created_before="2024-03-02", modified_before="2024-03-01"),
+    case("combined", "Spanish-language es-folder Harbor PDFs created March 1, before March 2.", "b",
+         extension="pdf", language="es", folder="es", filename="Harbor", path="es/",
+         created_from="2024-03-01", created_before="2024-03-02"),
+    case("literal-plus-fragment", "Find names containing notes and ending in .pdf.", "",
+         filename="notes", extension="pdf"),
+    case("folder-bridge-dev", "List filenames containing Bridge inside the folder named Spanish.", "",
+         folder="Spanish", filename="Bridge", split="development"),
+    case("folder-french-held", "List files named OBrien_100X.md in the folder named French.", "",
+         folder="French", exact_filename="OBrien_100X.md", split="holdout"),
+    case("folder-german-held", "List English-language files inside the folder named German.", "",
+         folder="German", language="en", split="holdout"),
+    case("folder-existing-union", "List English-language files inside the folder named Spanish.", "au",
+         folder="Spanish", language="en"),
+    case("folder-code-control", "List filename Bridge in Spanish folder, within es-only UI scope.", "t",
+         folder="Spanish", filename="Bridge", allowed="bdt"),
+    case("ui-conjunction", "Count PDFs, restricted by the existing UI Spanish/ path filter.", "ac",
+         op="count", extension="pdf", allowed="acu", cap=1),
+    case("ui-no-matches", "Count PDFs within an empty UI selection.", "", op="count", extension="pdf", allowed=""),
+    case("refine-offscreen", "Of those Spanish-folder files, how many have notes in the name?", "u",
+         prior="spanish-folder", op="count", within_previous=True, filename="notes"),
+    case("refine-folder-escape", "Of those Spanish-folder files, which have Bridge in the filename?", "",
+         prior="spanish-folder", within_previous=True, filename="Bridge", split="chained control"),
+    case("refine-exact-collision", "Of that exact Harbor filename selection, which files are in Spanish?", "",
+         prior="exact-conflict-dev", within_previous=True, language="es", split="chained control"),
+    case("refine-narrower", "Of those Ledger files, retain names also containing Tax.", "fgh",
+         prior="fragment", within_previous=True, filename="Tax"),
+    case("refine-conflicting", "Of those Ledger-and-Tax names, which also contain Budget?", "",
+         prior="refine-narrower", within_previous=True, filename="Budget"),
+    case("refine-other-field", "Of those German-language files, count PDFs.", "ftw",
+         prior="german-language", op="count", within_previous=True, extension="pdf"),
+    case("replace-explicit", "Switch those German PDFs to Spanish-language PDFs instead.", "beo",
+         prior="refine-other-field", op="count", extension="pdf", language="es", within_previous=False),
+    case("replace-intersection-probe", "Switch those German PDFs to Spanish-language PDFs instead.", "beo",
+         prior="refine-other-field", op="count", extension="pdf", language="es", within_previous=True,
+         split="argument contrast"),
+    case("fresh-search", "Start over and list English-language files across the archive.", ENGLISH,
+         prior="refine-other-field", language="en"),
+    case("fresh-count", "Start over. How many files are in the archive?", ALL,
+         prior="refine-conflicting", op="count", cap=1),
+]
+
+# Each reference question immediately follows the indicated catalog turn. None means no
+# contextual restriction. An empty path set means restrict the next search to zero files.
+def ref(key, prior, prompt, gold, split="control", allowed=None):
+    return dict(key=key, prior=prior, prompt=prompt, gold=gold, split=split, allowed=allowed)
+
+
+REFS = [
+    ref("plural-capped", "spanish-folder", "What do those files say about catalogprobe?", "acu"),
+    ref("plural-after-count", "german-language", "Do these documents mention catalogprobe?", GERMAN),
+    ref("singular", "punctuation", "What does that file say about catalogprobe?", "i"),
+    ref("empty", "no-match", "Which of those files mention catalogprobe?", ""),
+    ref("new", "spanish-folder", "Across the archive, find catalogprobe.", None),
+    ref("plural-ui", "spanish-folder", "Do those chapters mention catalogprobe?", "u", allowed="ut"),
+    ref("singular-ambiguous", "fragment", "Open that file.", None),
+    ref("they-dev", "spanish-folder", "What do they say about catalogprobe?", "acu", "development"),
+    ref("them-held", "french-language", "Which of them mention catalogprobe?", FRENCH, "holdout"),
+    ref("it-held", "punctuation", "Does it mention catalogprobe?", "i", "holdout"),
+    ref("singular-count", "refine-offscreen", "Does that file mention catalogprobe?", "u", "holdout"),
+    ref("pdfs-held", "pdf", "Which of those PDFs mention catalogprobe?", PDF, "holdout"),
+    ref("quoted-control", "spanish-folder", 'Across the archive, find the phrase "those files".', None),
+    ref("unrelated-it", "punctuation", "Is it possible to search across the archive for catalogprobe?", None),
+    ref("new-archive-pronoun", "spanish-folder",
+        "What do they say about catalogprobe across my entire archive, including files outside the earlier list?",
+        None, "holdout control"),
+    ref("ambiguous-it", "spanish-folder", "Does it mention catalogprobe?", None),
+    ref("plural-uk", "spanish-folder", "Що ці файли кажуть про catalogprobe?", "acu", "language diagnostic"),
+    ref("plural-fr", "french-language", "Ces documents mentionnent-ils catalogprobe ?", FRENCH, "language diagnostic"),
+]

@@ -676,3 +676,25 @@ nav [data-view=collection] { display: none; }
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+.search-details {
+  margin: 0 0 .5rem;
+  font-size: .875rem;
+  overflow-wrap: anywhere;
+}
+.search-details summary {
+  width: fit-content;
+  padding: .25rem 0;
+  cursor: pointer;
+  color: var(--green);
+}
+.search-details p { margin: .25rem 0; }
+.search-step { display: flex; flex-wrap: wrap; gap: .25rem .65rem; margin: .25rem 0; }
+.search-step code { color: var(--muted); }
+
+.catalog-references { display: grid; justify-items: start; gap: .25rem; margin-bottom: .5rem; min-width: 0; }
+.catalog-references .source { max-width: 100%; overflow-wrap: anywhere; text-align: left; }
+.catalog-references details { min-width: 0; max-width: 100%; }
+.catalog-references details .source { display: block; }
+.catalog-references summary { cursor: pointer; color: var(--green); font-size: .875rem; padding: .25rem 0; }
+.catalog-references small { color: var(--muted); }

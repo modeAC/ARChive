@@ -15,6 +15,7 @@ from werkzeug.exceptions import HTTPException
 
 from archive_app.agent_handler import AgentHandler
 from archive_app.archive_db import VectorHandler
+from archive_app.catalog_search import IncompleteCatalogSelection, InvalidCatalogDate
 from archive_app.document_llm import local_chat_model
 from archive_app.embedding import Embedder
 from archive_app.retrieval import keyword_search, vector_search
@@ -85,11 +86,18 @@ def library():
 
 def transcript(agent):
     turns = []
+    calls = {}
     for message in agent.history:
         if isinstance(message, HumanMessage):
-            turns.append({"query": message.text, "answer": "", "hits": []})
+            calls.clear()
+            turns.append({"query": message.text, "answer": "", "hits": [], "search_tools": []})
+        elif isinstance(message, AIMessage) and message.tool_calls:
+            calls.update((call["id"], call["name"]) for call in message.tool_calls)
         elif isinstance(message, ToolMessage):
             if message.content.startswith("["):
+                name = calls.pop(message.tool_call_id, None)
+                if name:
+                    turns[-1]["search_tools"].append(name)
                 passages = json.loads(message.content)
                 if message.artifact is None:
                     turns[-1]["hits"].extend(passages)
@@ -106,6 +114,9 @@ def transcript(agent):
                     turns[-1]["hits"] = selected + turns[-1]["hits"]
         elif isinstance(message, AIMessage) and not message.tool_calls:
             turns[-1]["answer"] = message.text
+            if "catalog" in message.additional_kwargs:
+                turns[-1]["search_tools"].append("search_documents")
+                turns[-1]["catalog"] = message.additional_kwargs["catalog"]
             if "verified_chunk" in message.additional_kwargs:
                 turns[-1]["citation"] = {
                     "path": message.additional_kwargs["verified_source"],
@@ -126,6 +137,10 @@ def local_request():
 
 @app.errorhandler(Exception)
 def error(exc):
+    if isinstance(exc, IncompleteCatalogSelection):
+        return jsonify(error=str(exc)), 409
+    if isinstance(exc, InvalidCatalogDate):
+        return jsonify(error=str(exc)), 400
     if isinstance(exc, HTTPException):
         return jsonify(error=exc.description), exc.code
     app.logger.exception("Archive operation failed")

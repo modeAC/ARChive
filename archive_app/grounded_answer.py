@@ -33,7 +33,21 @@ def verified_reply(reply, sources, *, include_answer=False):
         return AIMessage(content=NO_EVIDENCE)
 
     quote = quote.strip()
-    matches = {(path, chunk) for path, chunk, text in sources if quote in text}
+    sources = tuple(sources)
+
+    def locations(excerpt):
+        return {(path, chunk) for path, chunk, text in sources if excerpt in text}
+
+    matches = locations(quote)
+    if not matches:
+        # The reader sometimes copies the display label prepended by merge_top_chunks.
+        label = re.fullmatch(r"\[(c[0-9]+)\][ \t]+(\S.*)", quote, re.S)
+        if not label or label[1] != result.get("chunk_id"):
+            return AIMessage(content=NO_EVIDENCE)
+        quote = label[2]
+        matches = locations(quote)
+        if any(chunk != label[1] for _, chunk in matches):
+            return AIMessage(content=NO_EVIDENCE)
     if len(matches) != 1:
         return AIMessage(content=NO_EVIDENCE)
     path, chunk = matches.pop()
