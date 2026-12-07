@@ -223,7 +223,13 @@ __marimo__/
 .DS_Store
 
 # Local development materials
-/docs/
+/docs/*
+!/docs/assets/
+/docs/assets/*
+!/docs/assets/archive-readme.png
+!/docs/assets/archive-readme-wordmark.png
+!/docs/assets/archive-linkedin-cover.png
+!/docs/assets/archive-ui-demo.mp4
 /benchmarks/
 /examples/
 /tests/

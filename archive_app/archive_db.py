@@ -5,10 +5,9 @@ from pathlib import Path
 import lancedb
 import pyarrow as pa
 
-from archive_app.document_metadata import document_record, language_code
+from archive_app.document_metadata import PROJECT_ROOT, document_record, language_code
 from config import config
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CHUNK_COLUMNS = ("path", "chunk_id", "text", "embedding_text")
 
 CHUNK_SCHEMA = pa.schema(
@@ -88,20 +87,20 @@ class VectorHandler:
     def duplicate_paths(self):
         return self._aliases.copy()
 
-    def _refresh_documents(self, paths):
-        records = []
-        for path in paths:
-            chunks = (
-                self.chunks.search()
-                .where(f"path = {_literal(path)}")
-                .select(["chunk_id", "text", "metadata_json"])
-                .limit(None)
-                .to_list()
-            )
-            chunks.sort(key=lambda c: (len(c["chunk_id"]), c["chunk_id"]))
-            if chunks:
-                records.append(document_record(path, chunks))
+    def document_chunks(self, key, columns):
+        return (
+            self.chunks.search()
+            .where(f"path = {_literal(key)}")
+            .select(columns)
+            .limit(None)
+            .to_arrow()
+        )
 
+    def catalog_chunks(self, key):
+        rows = self.document_chunks(key, ["chunk_id", "text", "metadata_json"]).to_pylist()
+        return sorted(rows, key=lambda c: (len(c["chunk_id"]), c["chunk_id"]))
+
+    def _store_documents(self, records):
         if records:
             (
                 self.documents.merge_insert("path")
@@ -109,6 +108,20 @@ class VectorHandler:
                 .when_not_matched_insert_all()
                 .execute(pa.Table.from_pylist(records, schema=DOCUMENT_SCHEMA))
             )
+
+    def _refresh_documents(self, paths):
+        records = []
+        for key in paths:
+            chunks = self.catalog_chunks(key)
+            if chunks:
+                records.append(document_record(key, chunks))
+        self._store_documents(records)
+
+    def sync_document(self, key, chunks):
+        # A touched source or an interrupted catalog write can leave metadata behind.
+        record = document_record(key, chunks)
+        if record != self.read_document(key):
+            self._store_documents([record])
 
     def read_document(self, path):
         key = self.indexed_path(path)
@@ -201,7 +214,7 @@ class VectorHandler:
             if any(row["path"] != replace_path for row in rows):
                 raise ValueError("Expected chunks from a single document")
             merge.when_not_matched_by_source_delete(f"path = {_literal(replace_path)}")
-        merge.execute(rows)
+        merge.execute(pa.Table.from_pylist(rows, schema=CHUNK_SCHEMA))
 
         self._stored_paths.update(paths)
         self._refresh_documents({row["path"] for row in rows})

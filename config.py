@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 FROZEN_INDEX_ENCODER = "Qwen/Qwen3-Embedding-0.6B"
+FROZEN_INDEX_REVISION = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
 
 
 @dataclass(frozen=True)
@@ -25,8 +26,14 @@ class RuntimeConfig:
     mlx_model: str = "mlx-community/Qwen3-1.7B-4bit"
 
     embedding_model: str = FROZEN_INDEX_ENCODER
+    embedding_revision: str | None = None
+    embedding_precision: str = "auto"
+    embedding_batch_size: int | None = None
+    pdf_mode: str = "auto"
+    memory_limit_mib: int | None = None
+    conversion_revision: str | None = None
     benchmark_embedding_model: str = FROZEN_INDEX_ENCODER
-    benchmark_embedding_revision: str = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+    benchmark_embedding_revision: str = FROZEN_INDEX_REVISION
     embedding_dimensions: int = 1024
     chunk_tokens: int = 256
     merge_peers: bool = True
@@ -55,8 +62,34 @@ class RuntimeConfig:
     language_min_letters: int = 40
     language_min_probability: float = 0.8
 
+    def __post_init__(self):
+        if self.embedding_precision not in {"auto", "model", "float16", "bfloat16", "float32"}:
+            raise ValueError(
+                "embedding_precision must be auto, model, float16, bfloat16 or float32"
+            )
+        if self.embedding_batch_size is not None and (
+            type(self.embedding_batch_size) is not int or self.embedding_batch_size < 1
+        ):
+            raise ValueError("embedding_batch_size must be a positive integer")
+        if self.pdf_mode not in {"auto", "standard"}:
+            raise ValueError("pdf_mode must be auto or standard")
+
+    @property
+    def resolved_embedding_revision(self):
+        if self.embedding_revision is None and self.embedding_model == FROZEN_INDEX_ENCODER:
+            return FROZEN_INDEX_REVISION
+        return self.embedding_revision
+
 
 config = RuntimeConfig(
+    embedding_precision=os.getenv("ARCHIVE_EMBEDDING_PRECISION", RuntimeConfig.embedding_precision),
+    embedding_batch_size=int(os.environ["ARCHIVE_EMBEDDING_BATCH_SIZE"])
+    if "ARCHIVE_EMBEDDING_BATCH_SIZE" in os.environ
+    else None,
+    pdf_mode=os.getenv("ARCHIVE_PDF_MODE", RuntimeConfig.pdf_mode),
+    memory_limit_mib=int(os.environ["ARCHIVE_MEMORY_LIMIT_MIB"])
+    if "ARCHIVE_MEMORY_LIMIT_MIB" in os.environ
+    else None,
     database_path=os.getenv("ARCHIVE_DB", RuntimeConfig.database_path),
     web_port=int(os.getenv("ARCHIVE_PORT", RuntimeConfig.web_port)),
     chat_base_url=os.getenv("MLX_BASE_URL", RuntimeConfig.chat_base_url),

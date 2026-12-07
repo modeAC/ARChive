@@ -18,6 +18,8 @@ from archive_app.archive_db import VectorHandler
 from archive_app.catalog_search import IncompleteCatalogSelection, InvalidCatalogDate
 from archive_app.document_llm import local_chat_model
 from archive_app.embedding import Embedder
+from archive_app.importer import import_file
+from archive_app.memory_guard import check_memory
 from archive_app.retrieval import keyword_search, vector_search
 from config import config
 
@@ -43,7 +45,7 @@ def db():
 
 @cache
 def embedder():
-    return Embedder()
+    return Embedder(model_lock=model_lock)
 
 
 @cache
@@ -349,18 +351,18 @@ def import_documents(path):
                 job["current"] = str(file)
             result = {"path": str(file)}
             try:
-                with model_lock:
-                    rows = embedder().process_document(str(file))
-                    if not rows:
-                        raise ValueError("No readable passages found.")
-                    db().write(rows, replace_path=str(file))
-                result["count"] = len(rows)
+                check_memory()
+                result.update(import_file(file, db(), embedder(), publish_lock=model_lock))
             except Exception as exc:
+                result["error"] = str(exc) or type(exc).__name__
+                if isinstance(exc, MemoryError) or "out of memory" in str(exc).lower():
+                    raise MemoryError(
+                        f"Import stopped at {file.name}. {result['error']} Free memory and retry."
+                    ) from exc
                 logging.exception("Import failed for %s", file)
-                result["error"] = str(exc)
-
-            with job_lock:
-                job["files"].append(result)
+            finally:
+                with job_lock:
+                    job["files"].append(result)
     except Exception as exc:
         with job_lock:
             job["error"] = str(exc)

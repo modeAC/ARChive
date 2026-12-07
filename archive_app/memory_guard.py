@@ -1,0 +1,105 @@
+"""Memory checks for imports and a process-group watchdog for standalone benchmarks."""
+
+import ctypes
+import os
+import signal
+import subprocess
+import sys
+
+import psutil
+
+from config import config
+
+MIB = 1024**2
+
+if sys.platform == "darwin":
+    # macOS charges compressed and Metal allocations to the task's physical footprint.
+    # rusage_info_v0 layout from <sys/resource.h>.
+    class _MacUsage(ctypes.Structure):
+        _fields_ = [
+            ("uuid", ctypes.c_uint8 * 16),
+            ("counters", ctypes.c_uint64 * 5),
+            ("wired", ctypes.c_uint64),
+            ("resident", ctypes.c_uint64),
+            ("footprint", ctypes.c_uint64),
+            ("timestamps", ctypes.c_uint64 * 2),
+        ]
+
+    _get_usage = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pid_rusage
+    _get_usage.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.POINTER(_MacUsage))
+
+
+def process_bytes(process):
+    if sys.platform == "darwin":
+        usage = _MacUsage()
+        if _get_usage(process.pid, 0, ctypes.byref(usage)) == 0:
+            return usage.footprint
+    return process.memory_info().rss
+
+
+def workload_limit(total):
+    if config.memory_limit_mib is None:
+        return total // 2
+    if config.memory_limit_mib < 1:
+        raise ValueError("ARCHIVE_MEMORY_LIMIT_MIB must be a positive integer")
+    return config.memory_limit_mib * MIB
+
+
+def check_memory(process=None, *, include_children=False):
+    """Return the additional bytes available within both limits."""
+    memory = psutil.virtual_memory()
+    reserve = min(memory.total // 4, 4096 * MIB)
+    if memory.available <= reserve:
+        raise MemoryError(
+            f"{memory.available // MIB} MiB available, {reserve // MIB} MiB reserved for the system."
+        )
+    process = psutil.Process() if process is None else process
+    used = process_bytes(process)
+    if include_children:
+        for child in process.children(recursive=True):
+            try:
+                used += process_bytes(child)
+            except psutil.NoSuchProcess:
+                continue
+    limit = workload_limit(memory.total)
+    if used >= limit:
+        raise MemoryError(f"Workload uses {used // MIB} MiB, memory limit is {limit // MIB} MiB.")
+    return min(memory.available - reserve, limit - used)
+
+
+def run_guarded(command):
+    """Monitor from outside the workload so native calls cannot block the checks."""
+    check_memory()
+    child = subprocess.Popen(command, start_new_session=True)
+    try:
+        process = psutil.Process(child.pid)
+        while child.poll() is None:
+            try:
+                check_memory(process, include_children=True)
+            except psutil.NoSuchProcess:
+                return child.wait()
+            try:
+                return child.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                continue
+        return child.returncode
+    finally:
+        # Stop helpers as well, even if the group leader has exited.
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit("Usage: python -m archive_app.memory_guard COMMAND [ARG ...]")
+    # Unwind run_guarded so stopping the launcher also stops its process group.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda signum, frame: sys.exit(128 + signum))
+    try:
+        status = run_guarded(sys.argv[1:])
+    except (MemoryError, psutil.Error, OSError, ValueError) as exc:
+        sys.exit(f"Workload stopped by memory guard. {exc}")
+    sys.exit(status if status >= 0 else 128 - status)

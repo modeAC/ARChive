@@ -8,6 +8,8 @@ from zipfile import BadZipFile, ZipFile
 
 from config import config
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
 
 def language_code(tag):
     if isinstance(tag, str):
@@ -45,7 +47,7 @@ def file_language(path):
 
 
 def document_record(key, chunks):
-    path = Path(key)
+    path = PROJECT_ROOT / key
     try:
         stat = path.stat()
     except OSError:

@@ -428,7 +428,7 @@ async function importStatus(job) {
   $("importStatus").textContent = job.error || (job.running ? "Indexing " + (job.current || "folder…") :
     job.files.length ? "Import finished." : "");
   $("importFiles").replaceChildren(...job.files.map(f => node("p", nameOf(f.path) + " — " +
-    (f.error || f.count + (f.count === 1 ? " passage" : " passages")),"row")));
+    (f.error || (f.unchanged ? "Unchanged · " : "") + f.count + (f.count === 1 ? " passage" : " passages")),"row")));
   if (job.running) timer = setTimeout(async () => {
     try { await importStatus(await api("/api/import")); }
     catch (e) { $("importStatus").textContent = e.message; $("importForm").querySelector("button").disabled = false; }
