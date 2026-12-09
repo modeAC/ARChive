@@ -6,13 +6,14 @@
 {%- endmacro %}
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ARChive · Document workspace</title><link rel="icon" href="/static/archive-mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/archive.css"><script defer src="/static/archive.js"></script></head>
+<title>ARChive · Document workspace</title><link rel="icon" href="/static/archive-mark.svg" type="image/svg+xml"><link rel="stylesheet" href="/static/archive.css"><link rel="stylesheet" href="/static/collection.css"><link rel="stylesheet" href="/static/reader.css">
+<script defer src="/static/archive.js"></script><script defer src="/static/collection.js"></script><script defer src="/static/reader.js"></script></head>
 <body>
 <a class="skip" href="#workspace">Skip to workspace</a>
 <header><div class="brand"><img class="mark" src="/static/archive-mark.svg" alt="" width="32" height="32"> ARChive</div>
-<span id="modelStatus" role="status">Checking chat model…</span><nav aria-label="Workspace">
-<button data-view="search" aria-current="page">Search</button><button data-view="chat">Chat</button><button data-view="import">Import</button>
-</nav></header>
+<nav aria-label="Workspace">
+<button data-view="search" aria-current="page">Search</button><button data-view="chat">Chat</button><button data-view="collection">Collection</button>
+</nav><span id="modelStatus" role="status">Checking chat model…</span></header>
 <main id="workspace" tabindex="-1">
 <aside class="catalogue" aria-label="Collection">
   <details id="collectionPanel" open>
@@ -21,6 +22,13 @@
   </details>
 </aside>
 <div class="workbench">
+{% if saved_citation %}
+<noscript><section aria-label="Saved citation">
+<h1>{{ saved_citation.title }} · Revision {{ saved_citation.ordinal }}</h1>
+<blockquote>{{ saved_citation.quote }}</blockquote>
+<a href="{{ url_for('history.original', d=saved_citation.document, r=saved_citation.revision) }}">Download saved original</a>
+</section></noscript>
+{% endif %}
 <section id="search">
 <h1>Search</h1>
 <form id="searchForm"><label for="query">Search query</label>
@@ -48,13 +56,12 @@
 <div class="chat-tools"><button id="reset">New conversation</button></div>
 <div id="turns"></div><form id="chatForm"><details class="options"><summary>Answer options</summary><div class="search-options"><label>Answer passages <select id="chatPassages">{{ passage_options() }}</select></label><label><input type="checkbox" id="chatQuotes"> Exact quote lookup (experimental)</label></div></details><label for="question">Your message</label>
 <div class="entry"><textarea id="question" rows="2" placeholder="Ask about your documents" required></textarea><button class="primary">Send</button></div></form><p id="chatStatus" role="status"></p></section>
-<section id="import" hidden><h1>Import</h1>
-<form id="importForm"><label for="path">File or folder path on this Mac</label>
-<div class="entry"><input id="path" placeholder="~/Documents/Archive" required><button class="primary">Import</button></div>
-<p class="hint">PDF, DOCX, Markdown and text. Folders include subfolders.</p></form>
-<progress id="importProgress" hidden aria-label="Indexing progress"></progress><p id="importStatus" role="status"></p><div id="importFiles" class="rows"></div></section>
+<div class="workspace-location" aria-label="Current location">
+  <svg aria-hidden="true" viewBox="0 0 24 24"><use href="#col-folder"/></svg>
+  Workspace <span aria-hidden="true">›</span> <strong>Collection</strong>
 </div>
-
+{% include 'collection.html' %}
+</div>
 </main>
-<dialog id="reader" aria-labelledby="readerName"><header><h2 id="readerName"></h2><button id="closeReader" autofocus>Close ×</button></header><article><div id="readerPath" class="result-path"></div><a id="original" target="_blank" rel="noopener">Open original ↗</a><div id="passages"></div></article></dialog>
+{% include 'reader.html' %}
 </body></html>

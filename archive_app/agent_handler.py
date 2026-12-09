@@ -20,6 +20,7 @@ from archive_app.catalog_search import (
     selected_paths,
     selection_action,
 )
+from archive_app.document_metadata import is_page_key
 from archive_app.grounded_answer import answer_messages, question_scope, verified_reply
 from archive_app.retrieval import keyword_search, merge_top_chunks, rerank_hits, vector_search
 from config import config
@@ -219,7 +220,6 @@ class AgentHandler:
         elif self.source_paths is not None:
             self.scope["source_paths"] = self.source_paths
 
-        chunk_texts = {}
         seen = set()
         vector_result = None
         vector_hits = []
@@ -242,17 +242,27 @@ class AgentHandler:
                 model = self.model.bind_tools(offered) if stage else self.model
                 grounding = verify and vector_result is not None
                 if grounding:
-                    evidence = [
-                        hit
-                        for m in messages[len(history) + 2 :]
-                        if isinstance(m, ToolMessage) and m.content.startswith("[")
-                        for hit in json.loads(m.content)
-                    ]
-                    visible = [
-                        (hit["path"], chunk, chunk_texts[hit["path"], chunk])
-                        for hit in evidence
-                        for chunk in hit.get("chunk_ids", [hit["chunk_id"]])
-                    ]
+                    evidence = []
+                    visible = []
+                    for message in messages[len(history) + 2 :]:
+                        if not isinstance(message, ToolMessage) or not message.content.startswith(
+                            "["
+                        ):
+                            continue
+                        groups = json.loads(message.content)
+                        evidence.extend(groups)
+                        keys = {
+                            (group["path"], chunk)
+                            for group in groups
+                            for chunk in group.get("chunk_ids", [group["chunk_id"]])
+                        }
+                        for row in message.artifact or []:
+                            key = (row["path"], row["chunk_id"])
+                            if key in keys:
+                                source = (*key, row["passage"])
+                                if "evidence_ref" in row:
+                                    source += (row["evidence_ref"],)
+                                visible.append(source)
                     reply = (
                         self.model.invoke(answer_messages(question, evidence))
                         if evidence
@@ -387,13 +397,6 @@ class AgentHandler:
                         vector_query = args.get("query") or question
 
                     hits = stage.invoke(args)
-                    if verify:
-                        for hit in hits:
-                            key = (hit["path"], hit["chunk_id"])
-                            chunk_texts[key] = (
-                                hit["text"] if "text" in hit else hit["embedding_text"]
-                            )
-
                     if self.passage_mode == "merged":
                         if vector_result is None:
                             hits = rerank_hits(question, hits)
@@ -414,13 +417,15 @@ class AgentHandler:
                                     {
                                         "path": key[0],
                                         "chunk_id": key[1],
-                                        "passage": chunk_texts[key]
-                                        if verify
+                                        "passage": hit["text"]
+                                        if verify and "text" in hit
                                         else hit["embedding_text"],
                                     }
                                 )
                                 if "similarity" in hit:
                                     passages[-1]["similarity"] = hit["similarity"]
+                                if hit.get("evidence_ref"):
+                                    passages[-1]["evidence_refs"] = {key[1]: hit["evidence_ref"]}
 
                         if self.document_limit and vector_result is not None and passages:
                             # A keyword fallback targets missing evidence. Give its documents
@@ -438,13 +443,13 @@ class AgentHandler:
 
                     # Keep individual chunk scores for the reader outside the LLM prompt.
                     visible = {
-                        (p["path"], cid)
+                        (p["path"], cid, p.get("evidence_refs", {}).get(cid))
                         for p in passages
                         for cid in p.get("chunk_ids", [p["chunk_id"]])
                     }
                     artifact = []
                     for hit in hits:
-                        key = (hit["path"], hit["chunk_id"])
+                        key = (hit["path"], hit["chunk_id"], hit.get("evidence_ref"))
                         if key in visible:
                             visible.remove(key)
                             artifact.append(
@@ -456,6 +461,13 @@ class AgentHandler:
                                     fts_score=hit.get("_score"),
                                 )
                             )
+                            if hit.get("evidence_ref"):
+                                artifact[-1]["evidence_ref"] = hit["evidence_ref"]
+                            if is_page_key(key[0]) and hit.get("filename"):
+                                artifact[-1]["filename"] = hit["filename"]
+                    # Store immutable references in artifacts; the model only needs the passages.
+                    for passage in passages:
+                        passage.pop("evidence_refs", None)
                     content = json.dumps(passages, ensure_ascii=False)
                     executed = True
 

@@ -36,7 +36,11 @@ def verified_reply(reply, sources, *, include_answer=False):
     sources = tuple(sources)
 
     def locations(excerpt):
-        return {(path, chunk) for path, chunk, text in sources if excerpt in text}
+        return {
+            (path, chunk, ref[0] if ref else None)
+            for path, chunk, text, *ref in sources
+            if excerpt in text
+        }
 
     matches = locations(quote)
     if not matches:
@@ -46,19 +50,22 @@ def verified_reply(reply, sources, *, include_answer=False):
             return AIMessage(content=NO_EVIDENCE)
         quote = label[2]
         matches = locations(quote)
-        if any(chunk != label[1] for _, chunk in matches):
+        if any(chunk != label[1] for _, chunk, _ in matches):
             return AIMessage(content=NO_EVIDENCE)
     if len(matches) != 1:
         return AIMessage(content=NO_EVIDENCE)
-    path, chunk = matches.pop()
+    path, chunk, ref = matches.pop()
 
     answer = result.get("answer")
     body = quote
     if include_answer and isinstance(answer, str) and answer.strip() and answer.strip() != quote:
         body = f"{answer.strip()}\n\n“{quote}”"
+    citation = {"verified_source": path, "verified_chunk": chunk}
+    if ref:
+        citation["evidence_ref"] = ref
     return AIMessage(
         content=f"{body}\n\nSource: {path} ({chunk})",
-        additional_kwargs={"verified_source": path, "verified_chunk": chunk},
+        additional_kwargs=citation,
     )
 
 

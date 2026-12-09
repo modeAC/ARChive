@@ -5,10 +5,19 @@ from pathlib import Path
 import lancedb
 import pyarrow as pa
 
-from archive_app.document_metadata import PROJECT_ROOT, document_record, language_code
+from archive_app.collection import CollectionStore
+from archive_app.document_metadata import (
+    PROJECT_ROOT,
+    canonical_source_path,
+    chunk_metadata,
+    document_record,
+    is_page_key,
+    language_code,
+)
+from archive_app.history.store import Store
 from config import config
 
-CHUNK_COLUMNS = ("path", "chunk_id", "text", "embedding_text")
+CHUNK_COLUMNS = ("path", "chunk_id", "text", "embedding_text", "metadata_json")
 
 CHUNK_SCHEMA = pa.schema(
     [
@@ -36,9 +45,22 @@ def _literal(value):
     return "'" + value.replace("'", "''") + "'"
 
 
+def _evidence_refs(rows):
+    for row in rows:
+        metadata = chunk_metadata(row.pop("metadata_json"))
+        ref = metadata.get("evidence_ref")
+        if isinstance(ref, str) and ref:
+            row["evidence_ref"] = ref
+            if "extraction_id" in metadata:
+                row["extraction_id"] = metadata["extraction_id"]
+    return rows
+
+
 class VectorHandler:
     def __init__(self, uri: str = config.database_path):
         self.db = lancedb.connect(uri)
+        self.collection = CollectionStore(self.db.uri)
+        self.history = Store(self.db.uri)
 
         # Local LanceDB stores each table and its indexes in a single directory.
         root = Path(self.db.uri)
@@ -61,7 +83,9 @@ class VectorHandler:
         self._stored_paths = {}
         self._aliases = {}
         # Prefer an existing absolute key when an older import also stored its relative alias.
-        for path in sorted(indexed, key=lambda p: (not Path(p).is_absolute(), p)):
+        for path in sorted(
+            indexed, key=lambda p: (not is_page_key(p) and not Path(p).is_absolute(), p)
+        ):
             absolute = self._absolute_path(path)
             preferred = self._stored_paths.setdefault(absolute, path)
             if preferred != path:
@@ -79,7 +103,7 @@ class VectorHandler:
 
     @staticmethod
     def _absolute_path(path):
-        return (PROJECT_ROOT / path).resolve()
+        return path if is_page_key(path) else canonical_source_path(PROJECT_ROOT / path)
 
     def indexed_path(self, path):
         return self._stored_paths.get(self._absolute_path(path), path)
@@ -128,6 +152,14 @@ class VectorHandler:
         rows = self.documents.search().where(f"path = {_literal(key)}").limit(1).to_list()
         return rows[0] if rows else None
 
+    def _present_hits(self, rows):
+        if any(is_page_key(row["path"]) for row in rows):
+            names = {p["index_path"]: p["title"] + ".md" for p in self.history.pages()}
+            for row in rows:
+                if row["path"] in names:
+                    row["filename"] = names[row["path"]]
+        return _evidence_refs(rows)
+
     def search_documents(
         self,
         *,
@@ -140,10 +172,30 @@ class VectorHandler:
         modified_before=None,
     ):
         """Combine literal substring filters, primary language, and half-open UTC time ranges."""
+        metadata = {self.indexed_path(k): v for k, v in self.collection.metadata().items()}
+        pages = {p["index_path"]: p for p in self.history.pages()}
         filters = [self._exclude_aliases] if self._exclude_aliases else []
+        hidden = [path for path, entry in metadata.items() if entry["trashed"]]
+        if hidden:
+            filters.append("path NOT IN (" + ", ".join(map(_literal, hidden)) + ")")
         for field, value in (("filename", filename), ("path", path)):
             if value:
-                filters.append(f"strpos(lower({field}), lower({_literal(value)})) > 0")
+                clause = f"strpos(lower({field}), lower({_literal(value)})) > 0"
+                if field == "filename":
+                    renamed = [
+                        p
+                        for p, doc in pages.items()
+                        if value.casefold() in (doc["title"] + ".md").casefold()
+                    ]
+                    if renamed:
+                        clause = (
+                            "("
+                            + clause
+                            + " OR path IN ("
+                            + ", ".join(map(_literal, renamed))
+                            + "))"
+                        )
+                filters.append(clause)
         if language:
             code = language_code(language)
             if not code:
@@ -166,10 +218,25 @@ class VectorHandler:
         query = self.documents.search()
         if filters:
             query = query.where(" AND ".join(filters))
-        return sorted(query.limit(None).to_list(), key=lambda r: r["path"])
+        rows = []
+        for row in query.limit(None).to_list():
+            key = row["path"]
+            if key in pages:
+                row["filename"] = pages[key]["title"] + ".md"
+                if filename and filename.casefold() not in row["filename"].casefold():
+                    continue
+                row["folder"] = json.loads(pages[key]["initial_folder"] or '["Pages"]')
+            if key in metadata:
+                row["folder"] = metadata[key]["folder"]
+            rows.append(row)
+        return sorted(rows, key=lambda r: r["path"])
 
     def write(self, chunks: list[dict], *, replace_path=None) -> None:
         if not chunks:
+            if replace_path is not None:
+                key = self.indexed_path(replace_path)
+                self.chunks.delete(f"path = {_literal(key)}")
+                self.sync_document(key, [])
             return
 
         rows = []
@@ -183,7 +250,7 @@ class VectorHandler:
             preferred = self._stored_paths.get(absolute)
             if preferred is None:
                 # Files get canonical keys. Offline and synthetic records can supply a logical ID.
-                preferred = str(absolute) if absolute.is_file() else path
+                preferred = str(absolute) if not is_page_key(path) and absolute.is_file() else path
             stored[path] = paths.setdefault(absolute, preferred)
 
         for chunk in chunks:
@@ -242,12 +309,15 @@ class VectorHandler:
         if chunk_limit < 1:
             return []
 
+        hidden = {self.indexed_path(p) for p in self.collection.hidden()}
         path_filter = self._exclude_aliases
         if source_paths is not None:
-            source_paths = {self.indexed_path(p) for p in source_paths}
+            source_paths = {self.indexed_path(p) for p in source_paths} - hidden
         if source_path:
             source_path = self.indexed_path(source_path)
-            if source_paths is not None and source_path not in source_paths:
+            if source_path in hidden or (
+                source_paths is not None and source_path not in source_paths
+            ):
                 return []
             path_filter = f"path = {_literal(source_path)}"
         elif source_paths is not None:
@@ -255,6 +325,9 @@ class VectorHandler:
             if not allowed:
                 return []
             path_filter = "path IN (" + ", ".join(map(_literal, allowed)) + ")"
+        elif hidden:
+            visible = "path NOT IN (" + ", ".join(map(_literal, sorted(hidden))) + ")"
+            path_filter = f"{path_filter} AND {visible}" if path_filter else visible
 
         is_text = isinstance(query, str)
         if is_text:
@@ -278,10 +351,12 @@ class VectorHandler:
                 row["similarity"] = 1 - row["_distance"]
             if min_similarity is not None:
                 rows = [row for row in rows if row["similarity"] >= min_similarity]
-        return rows
+        return self._present_hits(rows)
 
     def read_chunks(self, path, chunk_ids):
-        if not chunk_ids:
+        if not chunk_ids or self.indexed_path(path) in {
+            self.indexed_path(p) for p in self.collection.hidden()
+        }:
             return []
         ids = ", ".join(map(_literal, chunk_ids))
         rows = (
@@ -291,4 +366,6 @@ class VectorHandler:
             .limit(len(chunk_ids))
             .to_list()
         )
-        return sorted(rows, key=lambda row: int(row["chunk_id"].removeprefix("c")))
+        return sorted(
+            self._present_hits(rows), key=lambda row: int(row["chunk_id"].removeprefix("c"))
+        )

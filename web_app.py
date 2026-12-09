@@ -5,19 +5,36 @@ from collections import Counter
 from functools import cache
 from http.client import HTTPException as HTTPClientError
 from pathlib import Path
-from threading import Lock, Thread
-from urllib.parse import urlsplit
+from threading import Event, Lock, Thread
 from urllib.request import urlopen
 
-from flask import Flask, abort, jsonify, render_template, request, send_file, session
+from flask import (
+    Flask,
+    abort,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    send_file,
+    session,
+    url_for,
+)
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from werkzeug.exceptions import HTTPException
 
 from archive_app.agent_handler import AgentHandler
 from archive_app.archive_db import VectorHandler
 from archive_app.catalog_search import IncompleteCatalogSelection, InvalidCatalogDate
+from archive_app.collection import collection_blueprint, place_import, validate_folder
 from archive_app.document_llm import local_chat_model
+from archive_app.document_metadata import display_filename, is_page_key
 from archive_app.embedding import Embedder
+from archive_app.history.api import history_blueprint
+from archive_app.history.docx_api import docx_blueprint
+from archive_app.history.evidence import read_citation
+from archive_app.history.indexing import drain_jobs
+from archive_app.history.store import HistoryError, Store
+from archive_app.import_selection import import_entries, pick_paths, source_paths
 from archive_app.importer import import_file
 from archive_app.memory_guard import check_memory
 from archive_app.retrieval import keyword_search, vector_search
@@ -53,6 +70,55 @@ def model():
     return local_chat_model()
 
 
+history_event = Event()
+history_worker_lock = Lock()
+history_thread = None
+
+
+def _history_worker(index, processor):
+    retry_after = None
+    while True:
+        history_event.wait(retry_after)
+        history_event.clear()
+        try:
+            if retry_after:
+                check_memory()
+            drained = drain_jobs(index, processor, publish_lock=model_lock)
+            retry_after = None if drained else 5
+        except MemoryError:
+            retry_after = 5
+        except Exception:
+            app.logger.exception("History indexing interrupted; queued work is durable")
+            retry_after = None
+
+
+def wake_history():
+    global history_thread
+    with history_worker_lock:
+        if history_thread is None:
+            history_thread = Thread(target=_history_worker, args=(db(), embedder()), daemon=True)
+            history_thread.start()
+        history_event.set()
+
+
+@cache
+def resume_history():
+    from archive_app.history.file_writes import recover
+
+    history = Store(config.database_path)
+    if history.path.is_file():
+        recover(history)
+        wake_history()
+
+
+app.register_blueprint(
+    history_blueprint(lambda: db(), lambda: embedder(), lambda: wake_history(), model_lock, FORMATS)
+)
+
+
+app.register_blueprint(docx_blueprint(lambda: db(), lambda: embedder(), lambda: wake_history(), model_lock))
+
+
 @app.get("/api/model-status")
 def model_status():
     base = config.chat_base_url.rstrip("/").removesuffix("/v1")
@@ -76,7 +142,9 @@ def document_rows(path):
         .to_list()
     )
     if not rows:
-        abort(404, "Document is no longer in the index.")
+        tracked = Store(db().db.uri).document(path)
+        if not tracked or tracked["index_path"] != path:
+            abort(404, "Document is no longer in the index.")
     return sorted(rows, key=lambda row: int(row["chunk_id"].removeprefix("c")))
 
 
@@ -84,6 +152,9 @@ def library():
     paths = db().chunks.search().select(["path"]).limit(None).to_arrow().column("path").to_pylist()
     counts = Counter(paths)
     return {p: n for p, n in counts.items() if db().indexed_path(p) == p}
+
+
+app.register_blueprint(collection_blueprint(lambda: db(), lambda: library()))
 
 
 def transcript(agent):
@@ -124,6 +195,8 @@ def transcript(agent):
                     "path": message.additional_kwargs["verified_source"],
                     "chunk_id": message.additional_kwargs["verified_chunk"],
                 }
+                if ref := message.additional_kwargs.get("evidence_ref"):
+                    turns[-1]["citation"]["evidence_ref"] = ref
     return turns
 
 
@@ -131,14 +204,20 @@ def transcript(agent):
 def local_request():
     if request.method == "POST":
         origin = request.headers.get("Origin")
-        if origin and urlsplit(origin).netloc != request.host:
+        if origin and origin != request.host_url.rstrip("/"):
             abort(403)
-        if not request.is_json:
+        if request.endpoint == "docx.save_file":
+            if request.headers.get("X-Archive-Editor") != "docx" or request.mimetype != "multipart/form-data":
+                abort(415)
+        elif not request.is_json:
             abort(415)
+    resume_history()
 
 
 @app.errorhandler(Exception)
 def error(exc):
+    if isinstance(exc, HistoryError):
+        return jsonify(code=exc.code, message=exc.message, **exc.details), exc.status
     if isinstance(exc, IncompleteCatalogSelection):
         return jsonify(error=str(exc)), 409
     if isinstance(exc, InvalidCatalogDate):
@@ -157,12 +236,34 @@ def home():
     return render_template("archive.html", settings=config)
 
 
+@app.get("/history/citations/<citation_id>")
+def citation_permalink(citation_id):
+    status = 200
+    try:
+        citation = read_citation(Store(db().db.uri), citation_id)
+    except HistoryError as exc:
+        if exc.status != 404:
+            raise
+        citation, status = None, 404
+    session.setdefault("id", secrets.token_urlsafe(24))
+    return render_template("archive.html", settings=config, saved_citation=citation), status
+
+
 @app.get("/api/library")
 def list_documents():
-    return jsonify([
-        {"path": path, "count": count, "folders": Path(path).parent.parts}
-        for path, count in sorted(library().items())
-    ])
+    from archive_app.collection import collection_items
+
+    files = []
+    for item in collection_items(db(), library()):
+        if not item["trashed"]:
+            # Older clients expect the filesystem anchor in path-derived folder arrays.
+            folders = (
+                Path(item["path"]).parent.parts
+                if item["kind"] == "source" and item["version"] == 0
+                else item["folder"]
+            )
+            files.append({**item, "folders": folders})
+    return jsonify(files)
 
 
 def matching_documents(filters):
@@ -197,6 +298,17 @@ def document_catalog():
 def document():
     path = request.args["path"]
     rows = document_rows(path)
+    if is_page_key(path):
+        page = Store(db().db.uri).document(path)
+        if "original" in request.args:
+            if not page:
+                abort(404, "Page is unavailable.")
+            return redirect(
+                url_for(
+                    "history.original", d=page["id"], r=page["indexed_revision"] or page["head"]
+                )
+            )
+        return jsonify(rows=rows, original=bool(page))
     original = ROOT / path
     available = original.is_file() and original.suffix.lower() in FORMATS
     if "original" in request.args:
@@ -327,42 +439,63 @@ def search():
                 "passage": h["text"],
                 "similarity": h.get("similarity"),
                 "fts_score": h.get("_score"),
-                **({"filename": h["filename"]} if mode == "vector" else {}),
+                **({"evidence_ref": h["evidence_ref"]} if h.get("evidence_ref") else {}),
+                **(
+                    {"filename": h.get("filename") or display_filename(h["path"])}
+                    if mode == "vector" or is_page_key(h["path"])
+                    else {}
+                ),
             }
             for h in hits
         ]
     )
 
 
-def import_documents(path):
+def import_documents(paths, destination=None, retry=None):
     try:
-        files = (
-            [path]
-            if path.is_file()
-            else sorted(p for p in path.rglob("*") if p.is_file() and p.suffix.lower() in FORMATS)
-        )
-        if not files:
-            raise ValueError("No supported documents in this folder.")
+        roots = [paths] if isinstance(paths, Path) else paths
+        selections = retry.items() if retry else ((path, destination) for path in roots)
+        files, skipped = import_entries(selections, FORMATS)
         with job_lock:
-            job["total"] = len(files)
+            job.update(
+                total=len(files),
+                skipped=skipped,
+                _pending={file: folder for file, folder, _ in files},
+            )
+        if not files:
+            raise ValueError("No supported documents to import.")
 
-        for file in files:
+        for file, folder, scan_error in files:
             with job_lock:
                 job["current"] = str(file)
             result = {"path": str(file)}
             try:
+                if scan_error or not file.is_file():
+                    raise ValueError(scan_error or "Source is unavailable.")
+                if folder is not None:
+                    validate_folder(folder)
                 check_memory()
-                result.update(import_file(file, db(), embedder(), publish_lock=model_lock))
+                index = db()
+                result.update(import_file(file, index, embedder(), publish_lock=model_lock))
+                if result.get("index_status") in {"pending", "running"}:
+                    wake_history()
+                if folder is not None:
+                    key = index.indexed_path(str(file))
+                    result.update(key=key, folder=place_import(index, key, folder))
+                elif "id" in job:
+                    result["key"] = index.indexed_path(str(file))
             except Exception as exc:
                 result["error"] = str(exc) or type(exc).__name__
                 if isinstance(exc, MemoryError) or "out of memory" in str(exc).lower():
                     raise MemoryError(
                         f"Import stopped at {file.name}. {result['error']} Free memory and retry."
                     ) from exc
-                logging.exception("Import failed for %s", file)
+                logging.warning("Import failed for %s: %s", file, result["error"])
             finally:
                 with job_lock:
                     job["files"].append(result)
+                    if "error" not in result:
+                        job["_pending"].pop(file)
     except Exception as exc:
         with job_lock:
             job["error"] = str(exc)
@@ -371,24 +504,59 @@ def import_documents(path):
             job.update(running=False, current="")
 
 
+@app.post("/api/import/pick")
+def pick_import():
+    data = request.get_json()
+    if not isinstance(data, dict) or data.keys() != {"kind"}:
+        abort(400, "Choose files or a folder.")
+    paths = pick_paths(data["kind"])
+    return jsonify(paths=paths, cancelled=not paths)
+
+
 @app.route("/api/import", methods=["GET", "POST"])
 def imports():
     with job_lock:
         if request.method == "POST":
             if job["running"]:
                 abort(409, "An import is already running.")
-            raw = request.json.get("path")
-            if not isinstance(raw, str) or not raw.strip():
-                abort(400, "Enter a file or folder path.")
-            path = Path(raw.strip()).expanduser().resolve()
-            if not (path.is_dir() or path.is_file() and path.suffix.lower() in FORMATS):
-                abort(400, "Choose an existing folder or a PDF, DOCX, Markdown or text file.")
-
+            data = request.get_json()
+            if not isinstance(data, dict):
+                abort(400, "Supply a file or folder selection.")
+            retry = None
+            if data.keys() == {"retry"}:
+                if not job.get("id") or data["retry"] != job["id"]:
+                    abort(409, "This import was replaced. Review the latest import.")
+                if not job.get("error") and not any(row.get("error") for row in job["files"]):
+                    abort(400, "There are no failed files to retry.")
+                retry = job.get("_pending")
+                paths = source_paths(job["paths"])
+                destination = job["destination"]
+            elif data.keys() == {"path"}:
+                value = data["path"]
+                paths = source_paths([value.strip() if isinstance(value, str) else value])
+                path = paths[0]
+                if not (path.is_dir() or path.is_file() and path.suffix.lower() in FORMATS):
+                    abort(400, "Choose an existing folder or a PDF, DOCX, Markdown or text file.")
+                destination = None
+            elif "paths" in data and data.keys() <= {"paths", "destination"}:
+                paths = source_paths(data["paths"])
+                destination = validate_folder(data.get("destination", []))
+            else:
+                abort(400, "Supply a file or folder selection.")
             job.clear()
-            job.update(running=True, files=[], current="", total=0)
-            Thread(target=import_documents, args=(path,), daemon=True).start()
-        return jsonify(job)
+            job.update(
+                id=secrets.token_urlsafe(12),
+                running=True,
+                files=[],
+                current="",
+                total=0,
+                paths=list(map(str, paths)),
+                destination=destination,
+            )
+            Thread(target=import_documents, args=(paths, destination, retry), daemon=True).start()
+        return jsonify({key: value for key, value in job.items() if key != "_pending"})
 
 
 if __name__ == "__main__":
+    resume_history()
     app.run(host="127.0.0.1", port=config.web_port)

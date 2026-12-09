@@ -4,6 +4,7 @@ from collections import Counter
 from itertools import islice, zip_longest
 from pathlib import PureWindowsPath
 
+from archive_app.document_metadata import display_filename
 from config import config
 
 
@@ -44,15 +45,22 @@ def _expand_anchors(db, query, anchors, passage_mode, filters):
     passages = []
     for anchor in anchors:
         path = anchor["path"]
+        extraction = anchor.get("extraction_id")
         if passage_mode == "ranked":
             scoped = {**filters, "source_path": path}
-            passages.extend(db.search(query, config.ranked_per_document, **scoped))
+            rows = db.search(query, config.ranked_per_document, **scoped)
+            passages.extend([r for r in rows if r.get("extraction_id") == extraction] or [anchor])
         else:
             index = int(anchor["chunk_id"].removeprefix("c"))
             radius = config.neighbor_radius
             ids = [f"c{i}" for i in range(max(0, index - radius), index + radius + 1)]
-            for row in db.read_chunks(path, ids):
-                passages.append(anchor if row["chunk_id"] == anchor["chunk_id"] else row)
+            neighbors = {
+                r["chunk_id"]: r
+                for r in db.read_chunks(path, ids)
+                if r.get("extraction_id") == extraction
+            }
+            neighbors[anchor["chunk_id"]] = anchor
+            passages.extend(neighbors[cid] for cid in ids if cid in neighbors)
     return passages
 
 
@@ -112,7 +120,9 @@ def vector_search(
         query_terms = set(re.findall(r"[^\W_]+", query.casefold()))
 
         def score(hit):
-            stem = PureWindowsPath(hit["path"]).stem.casefold()
+            stem = PureWindowsPath(
+                hit.get("filename") or display_filename(hit["path"])
+            ).stem.casefold()
             terms = set(re.findall(r"[^\W_]+", stem))
             overlap = len(query_terms & terms) / max(1, len(query_terms | terms))
             weight = config.filename_weight
@@ -121,7 +131,10 @@ def vector_search(
         hits.sort(key=score, reverse=True)
 
     selected = _expand_anchors(db, vector, hits[:limit], passage_mode, filters)
-    return [{**hit, "filename": PureWindowsPath(hit["path"]).name} for hit in selected]
+    return [
+        {**hit, "filename": hit.get("filename") or display_filename(hit["path"])}
+        for hit in selected
+    ]
 
 
 def keyword_search(queries, db, *, chunk_limit=None, document_limit=None, **options):
@@ -190,6 +203,7 @@ def rerank_hits(query, hits):
 
 def merge_top_chunks(hits, document_limit=config.result_limit, *, relevance_first=False):
     by_file = {}
+    generations = {}
     seen = set()
     for rank, hit in enumerate(hits):
         path = hit["path"]
@@ -197,6 +211,9 @@ def merge_top_chunks(hits, document_limit=config.result_limit, *, relevance_firs
         if (path, index) in seen:
             continue
         if path not in by_file and len(by_file) >= document_limit:
+            continue
+        extraction = hit.get("extraction_id")
+        if generations.setdefault(path, extraction) != extraction:
             continue
         by_file.setdefault(path, []).append((index, rank, hit))
         seen.add((path, index))
@@ -221,6 +238,9 @@ def merge_top_chunks(hits, document_limit=config.result_limit, *, relevance_firs
         ids = [hit["chunk_id"] for _, hit in group]
         text = "\n\n".join(f"[{hit['chunk_id']}] {hit['text']}" for _, hit in group)
         passage = {"path": first["path"], "chunk_id": ids[0], "chunk_ids": ids, "passage": text}
+        refs = {hit["chunk_id"]: hit["evidence_ref"] for _, hit in group if hit.get("evidence_ref")}
+        if refs:
+            passage["evidence_refs"] = refs
         scores = [hit["similarity"] for _, hit in group if "similarity" in hit]
         if scores:
             passage["similarity"] = max(scores)

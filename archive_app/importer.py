@@ -1,10 +1,11 @@
 """Incremental imports. A processor supplies cache_key and process_document()."""
 
 import hashlib
-import json
 from contextlib import nullcontext
 from pathlib import Path
 
+from archive_app.document_metadata import canonical_source_path, chunk_metadata
+from archive_app.history.store import Store
 from archive_app.memory_guard import check_memory
 
 
@@ -14,8 +15,7 @@ def _source_version(path):
 
 
 def _receipt(metadata_json):
-    metadata = json.loads(metadata_json or "{}") or {}
-    receipt = metadata.get("_import")
+    receipt = chunk_metadata(metadata_json).get("_import")
     return receipt if isinstance(receipt, dict) else {}
 
 
@@ -28,6 +28,18 @@ def _previous_vectors(db, key, processor_key):
     }
 
 
+def _capture_if_tracked(store, path, key, db, processor_key):
+    if store is None or not any(store.document(name) for name in dict.fromkeys((key, str(path)))):
+        return None
+    result = store.capture_source(path, processor_key, index_path=key)
+    status = result["index_status"]
+    return {
+        "count": db.document_chunks(result["index_path"], ["chunk_id"]).num_rows,
+        "unchanged": result["unchanged"] and status == "complete",
+        "index_status": status,
+    }
+
+
 def import_file(path, db, processor, *, publish_lock=None):
     """Import one file and return its passage count and unchanged status.
 
@@ -36,37 +48,44 @@ def import_file(path, db, processor, *, publish_lock=None):
     A None key disables persistent reuse.
     """
     check_memory()
-    path = Path(path).resolve()
+    path = canonical_source_path(path)
     initial = _source_version(path)
     key = db.indexed_path(str(path))
     processor_key = processor.cache_key
+    uri = getattr(getattr(db, "db", None), "uri", None)
+    store = Store(uri) if isinstance(uri, (str, Path)) else None
+    if tracked := _capture_if_tracked(store, path, key, db, processor_key):
+        return tracked
     receipt = None
     vectors = {}
+    unchanged = False
     if processor_key is not None:
         with path.open("rb") as source:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
         previous = db.catalog_chunks(key)
         receipt = {"processor": processor_key, "sha256": digest, "count": len(previous)}
         receipts = [_receipt(row["metadata_json"]) for row in previous]
-        if previous and all(old == receipt for old in receipts):
-            if _source_version(path) != initial:
-                raise ValueError("Source changed during import. Retry the file.")
-            db.sync_document(key, previous)
-            return {"count": len(previous), "unchanged": True}
-        if any(old.get("processor") == processor_key for old in receipts):
+        unchanged = bool(previous) and all(old == receipt for old in receipts)
+        if not unchanged and any(old.get("processor") == processor_key for old in receipts):
             vectors = _previous_vectors(db, key, processor_key)
 
-    rows = processor.process_document(str(path), cached_vectors=vectors)
-    if not rows:
-        raise ValueError("No readable passages found.")
-    if receipt is not None:
-        receipt["count"] = len(rows)
-        for row in rows:
-            row.setdefault("metadata", {})["_import"] = receipt
+    if not unchanged:
+        rows = processor.process_document(str(path), cached_vectors=vectors)
+        if not rows:
+            raise ValueError("No readable passages found.")
+        if receipt is not None:
+            receipt["count"] = len(rows)
+            for row in rows:
+                row.setdefault("metadata", {})["_import"] = receipt
     # A web retrieval can read the match and then its neighboring passages.
     with publish_lock if publish_lock is not None else nullcontext():
         check_memory()
+        if tracked := _capture_if_tracked(store, path, key, db, processor_key):
+            return tracked
         if _source_version(path) != initial:
             raise ValueError("Source changed during import. Retry the file.")
+        if unchanged:
+            db.sync_document(key, previous)
+            return {"count": len(previous), "unchanged": True}
         db.write(rows, replace_path=str(path))
     return {"count": len(rows), "unchanged": False}

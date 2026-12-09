@@ -1,14 +1,14 @@
 # ARChive
 
-[![ARChive. Find documents from a half-remembered detail. Open source.](docs/assets/archive-readme.png)](https://github.com/modeAC/ARChive)
+[![ARChive. Find documents from a half-remembered detail. Open source.](assets/archive-readme.png)](https://github.com/modeAC/ARChive)
 
 ARChive is a local document archive for finding a file from a vague recollection, looking up an exact identifier, or asking a question about indexed passages. It runs on Apple Silicon with Flask, Docling, LanceDB, and an optional MLX chat server.
 
-This first draft supports document import, search, and chat with citations. Chat can carry a file selection through follow-up questions. Repeat imports skip unchanged files and reuse embeddings for passages that survive an edit.
+Organize sources in Collection, edit Markdown and Word documents, compare revisions, and pin passages that remain readable after a source changes. Chat can carry a file selection through follow-up questions. Repeat imports skip unchanged files and reuse embeddings for passages that survive an edit.
 
-<video controls src="https://github.com/modeAC/ARChive/raw/refs/heads/main/docs/assets/archive-ui-demo.mp4"></video>
+<video controls src="https://github.com/modeAC/ARChive/raw/refs/heads/main/assets/archive-ui-demo.mp4"></video>
 
-[Watch the 13-second ARChive demo (MP4)](docs/assets/archive-ui-demo.mp4)
+[Watch the 13-second ARChive demo (MP4)](assets/archive-ui-demo.mp4)
 
 ## Run it on macOS
 
@@ -21,7 +21,7 @@ python -m pip install -r requirements-macos.txt
 python -m archive_app.memory_guard python web_app.py
 ```
 
-1. Open [the local archive](http://127.0.0.1:8765). In **Import**, enter the path to a PDF, DOCX, Markdown or text file, or a folder to scan recursively. The per-file results show the passage count and mark unchanged files.
+1. Open [the local archive](http://127.0.0.1:8765). Open **Collection → Import files**, choose a destination, then pick files or a folder, or enter a local path. A folder import preserves the selected directory and its supported descendants. Review the per-file results and retry failures from Collection.
 2. In **Search**, use **Vector** for a description or **Full text** for a distinctive term. Vector search gives filename words a 20% ranking weight. Include a folder and filename, such as `de/guide.pdf`, to prioritize that file. Results are grouped by file in retrieval order. The strongest excerpt is visible first; expand the group for more matches. Each excerpt shows its cosine similarity or full-text score and opens at its source chunk. In neighbor mode, unscored passages are labeled “Adjacent context.” The reader can also open the original PDF or download the other supported originals while the source file is available.
 3. Use **Document filters** to narrow by filename, path, primary language or file dates. Submit just the filters to browse the catalog. **Maximum documents** limits distinct files. **Minimum vector similarity** is an inclusive cosine cutoff and applies only to vector matches.
 
@@ -78,6 +78,86 @@ passages = retrieve_passages(
 
 The first lookup returns up to ten FTS hits, which can come from the same file. The second selects up to three files and reads the passages around each best hit. To rank by cosine similarity, pass a query embedding in place of the string. Merged chat reranks vector candidates and can issue a separate FTS lookup when evidence is insufficient.
 
+## Version history and document editing
+
+Open a source and select **Start history** to keep its current bytes and future revisions.
+The reader lets you compare revisions, download a saved original, or pin a passage. From
+Collection, **New Document** starts a Markdown draft in the selected folder. Save explicitly
+to create a revision, and use **Pages** to return to authored documents. Moving, tagging or
+trashing an item changes the archive listing while preserving its source file and citations.
+
+Choose **Edit Markdown** on an imported UTF-8 `.md` file or **Edit DOCX** on a supported
+Word document to capture its current contents and open a working copy. **Save** (Cmd/Ctrl+S) writes to the displayed path and records the
+revision. **Save As…** lets you choose a new path, creates an independent file and switches
+the editor to it. From History, **Restore in editor** opens the selected revision as an
+unsaved draft. You can edit it, save it to the current file, use **Save As…** for a
+separate file, or close the editor and choose **Discard draft**. Only Save advances the
+original document’s history. If another app changes the file during editing, you can keep the draft with Save As
+or reload the external changes. If an interrupted save conflicts with a later disk edit on
+restart, ARChive keeps the draft under `<ARCHIVE_DB>.history/recovered/` and logs its path.
+Markdown editing accepts files up to 1 MiB.
+
+Authored pages keep their existing IDs and citation links. Their current files live under
+`<ARCHIVE_DB>.history/pages/`, with the path shown in the editor. New pages get a file
+on their first save. Older archive-only pages get one on their next save.
+Include this directory and imported originals when backing up the current files.
+
+### Word editor setup
+
+On a fresh checkout, build the Word editor once with Node.js 20.16+ on the 20.x line or Node.js 22.3+. Run these commands from the repository root.
+
+```sh
+npm --prefix frontend/docx-editor ci
+npm --prefix frontend/docx-editor run build
+```
+
+Start Flask as usual. **Collection → Edit DOCX** loads the editor and fonts from the local server. The toolbar supports rich text and **Insert citation** creates an ordinary Word hyperlink to the pinned passage. Search indexes each saved revision in the background. History compares the extracted text and identifies changes that affected only the file bytes.
+
+The editing limit is 32 MiB per file and 128 MiB expanded. A document with review markup, editing restrictions, embedded objects or a signature opens in the reader with its download action and a reason.
+
+The local Flask API also supports these workflows. Import a file, then call
+`POST /api/history/track` with its indexed path and a caller-generated `operation_id`.
+Subsequent imports of that file capture changed bytes. Ordinary files stay searchable
+without accumulating revisions. The first capture or page save creates the history database.
+
+```sh
+curl -sS http://127.0.0.1:8765/api/history/pages \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Filter maintenance","markdown":"Replace after 90 days.","operation_id":"create-maintenance-1"}'
+```
+
+The response includes the `document_id`, committed `head` revision and `index_status`.
+Save another revision with `POST /api/history/documents/{id}/save`, providing the
+current head as `base`, the Markdown and a fresh operation ID. Reuse the same operation
+ID and request body when retrying a request. A stale base returns HTTP 409 and
+`current_head`. Extraction and search indexing run in the background. A saved original
+is available immediately at `/api/history/documents/{id}/revisions/{revision}/original`.
+
+Search results for captured passages include `evidence_ref`. To save an exact quote,
+POST that ref as `evidence_ref`, its zero-based Unicode `start` and exclusive `end`,
+and an `operation_id` to `/api/history/citations`. Open the returned citation ID at
+`/history/citations/{id}` to read the frozen quote after reimport or restart. Compare
+source revisions at `/api/history/documents/{id}/compare?from={older}&to={newer}`.
+
+Run one writing ARChive server per archive. History is stored beside the Lance directory
+at `<ARCHIVE_DB>.history/history.sqlite3`. Folder membership, tags and Trash state use
+`<ARCHIVE_DB>.collection.sqlite3`. Back up both databases with Python's SQLite backup API
+or the SQLite shell's `.backup` command. Include the Lance directory in a stopped-app
+backup to preserve the current search index as well. Each distinct source file version
+retains its original bytes, so allow space for large PDF and DOCX revisions.
+
+### Run the workspace checks
+
+If you have the local test suite, run `python -m unittest discover -s tests -v` from the repository root. With the
+Word editor built, the archive Python active, Playwright available to Node, and Chrome installed,
+run `node tests/workspace_browser/run.cjs` for the desktop and mobile journeys. Set
+`ARCHIVE_TEST_PYTHON` if the archive interpreter is outside the active environment.
+The runner prints its temporary archive directory, starts the guarded loopback server,
+and saves screenshots there. It uses deterministic embeddings and fixture picker
+responses with real source files, SQLite, and LanceDB. Set `ARCHIVE_DOCX_CORPUS` to a
+local directory to include additional Word round trips. The runner checks each export
+in its temporary directory.
+
 ## Milestones and roadmap
 
 | Status | Milestone | What to expect |
@@ -86,6 +166,7 @@ The first lookup returns up to ten FTS hits, which can come from the same file. 
 | Implemented | Search and cited chat | Vector search, FTS fallback, explicit metadata filters, reusable conversations and chunk-level citation checks |
 | Implemented | Metadata-aware agent | Catalog counts and file lists, scoped refinements, and passage lookup for explicitly referenced catalog results |
 | Implemented | Faster indexing | Native extraction for simple PDFs, configurable embedding batches, and passage reuse after edits |
+| Implemented | Collection and history | Logical folders, tags, recoverable Trash, Markdown and DOCX editing, revision comparison and pinned citations |
 | Planned | Stronger evidence and faster answers | Expand held-out household cases and measure which answer retries recover correct facts |
 | Later | Summaries and portability | Evaluate import-time summaries and a second inference backend |
 

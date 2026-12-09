@@ -26,69 +26,41 @@ function node(tag, text, cls) {
   return el;
 }
 async function api(url, data) {
-  const options = data === undefined ? {} : {
+  const options = data === undefined ? {} : data instanceof FormData ? {
+    method: "POST", headers: {"X-Archive-Editor": "docx"}, body: data
+  } : {
     method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)
   };
   const response = await fetch(url, options);
-  const result = await response.json();
-  if (!response.ok) throw Error(result.error || response.statusText);
+  const result = await response.json().catch(() => null);
+  if (!response.ok) {
+    const error = new Error(result?.message || result?.error || response.statusText);
+    Object.assign(error, result, {status: response.status});
+    throw error;
+  }
   return result;
 }
-const compactCollection = matchMedia("(max-width: 840px)");
-const collectionButton = node("button", "Collection");
-collectionButton.dataset.view = "collection";
-collectionButton.setAttribute("aria-controls", "collectionPanel");
-document.querySelector("nav").append(collectionButton);
-
 function show(view) {
-  for (const b of document.querySelectorAll("[data-view]")) {
-    const active = b.dataset.view === view;
-    if (b !== collectionButton) $(b.dataset.view).hidden = !active;
-    if (active) b.setAttribute("aria-current", "page");
-    else b.removeAttribute("aria-current");
+  for (const button of document.querySelectorAll("header nav [data-view]")) {
+    const active = button.dataset.view === view;
+    $(button.dataset.view).hidden = !active;
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
   }
+  $("workspace").classList.toggle("in-collection", view === "collection");
+  if (view === "collection") window.archiveCollection.enter();
+  else library();
   if (view === "chat") $("turns").scrollTop = $("turns").scrollHeight;
-  if (view === "collection") $("collectionPanel").open = true;
-  if (compactCollection.matches) window.scrollTo(0, 0);
+  if (matchMedia("(max-width: 840px)").matches) window.scrollTo(0, 0);
 }
-for (const button of document.querySelectorAll("[data-view]")) {
-  const view = button.dataset.view;
-  const heading = $(view)?.querySelector("h1");
-  if (heading) heading.textContent = button.textContent.trim();
-  button.onclick = () => show(view);
+for (const button of document.querySelectorAll("header nav [data-view]")) {
+  button.onclick = () => show(button.dataset.view);
 }
-compactCollection.addEventListener("change", () => {
-  if (!compactCollection.matches && collectionButton.hasAttribute("aria-current")) show("search");
-});
-
-async function read(path, chunks = []) {
-  const dialog = $("reader");
-  if (!dialog.open) dialog.showModal();
-  $("readerName").textContent = nameOf(path);
-  $("readerPath").textContent = path;
-  $("original").hidden = true;
-  $("passages").textContent = "Loading passages…";
-
-  const url = "/api/document?" + new URLSearchParams({path});
-  const requestId = dialog.dataset.request = crypto.randomUUID();
-  try {
-    const doc = await api(url);
-    if (dialog.dataset.request !== requestId) return;
-    $("original").href = url + "&original=1";
-    $("original").hidden = !doc.original;
-
-    const parts = doc.rows.map(row => {
-      const p = node("p");
-      p.append(node("span", row.chunk_id, "chunk"), document.createTextNode(row.text));
-      if (chunks.includes(row.chunk_id)) p.className = "selected";
-      return p;
-    });
-    $("passages").replaceChildren(...parts);
-    dialog.scrollTop = 0;
-    dialog.querySelector(".selected")?.scrollIntoView({block:"center"});
-  } catch (e) { if (dialog.dataset.request === requestId) $("passages").textContent = e.message; }
+function readHit(hit, opener) {
+  window.archiveReader.open({
+    ...hit, chunks: hit.chunk_ids || (hit.chunk_id ? [hit.chunk_id] : [])
+  }, opener);
 }
-$("closeReader").onclick = () => $("reader").close();
 function chunkLabel(hit) {
   const ids = hit.chunk_ids;
   return ids?.length > 1 ? ids[0] + "–" + ids[ids.length - 1] : hit.chunk_id;
@@ -101,7 +73,7 @@ function row(hit) {
   if (hit.passage) details.append(node("span", hit.passage, "snippet"));
   b.append(node("span", nameOf(hit.path).split(".").pop().toUpperCase(), "filetype"), details, node("span", "›", "arrow"));
   b.title = hit.path;
-  b.onclick = () => read(hit.path, hit.chunk_ids || [hit.chunk_id]);
+  b.onclick = () => readHit(hit, b);
   return b;
 }
 function collectionTree(docs) {
@@ -151,8 +123,8 @@ async function library() {
     $("libraryCount").textContent = docs.length + (docs.length === 1 ? " file" : " files");
     $("library").replaceChildren(collectionTree(docs));
     if (!docs.length) {
-      const start = node("button", "Import a file or folder");
-      start.onclick = () => { show("import"); $("path").focus(); };
+      const start = node("button", "Open Collection");
+      start.onclick = () => show("collection");
       $("library").append(node("p", "Your collection is empty.", "empty"), start);
     }
   } catch (e) { $("library").textContent = e.message; }
@@ -180,7 +152,7 @@ function groupedResults(hits) {
     });
 
     const group = node("article", undefined, "result-document");
-    const heading = node("h3", nameOf(path));
+    const heading = node("h3", ordered[0].filename || nameOf(path));
     group.append(heading, node("div", path, "result-path"));
     function excerpt(hit) {
       const button = node("button", undefined, "excerpt");
@@ -192,8 +164,20 @@ function groupedResults(hits) {
       info.append(node("span", chunkLabel(hit)), node("span", metric));
       button.append(info, node("span", hit.passage, "excerpt-text"));
       button.title = "Read " + nameOf(path) + " at " + chunkLabel(hit);
-      button.onclick = () => read(path, hit.chunk_ids || [hit.chunk_id]);
-      return button;
+      button.onclick = () => readHit(hit, button);
+      if (!hit.evidence_refs || (hit.chunk_ids?.length || 0) < 2) return button;
+      const members = node("div", undefined, "excerpt-members");
+      members.setAttribute("role", "group");
+      members.setAttribute("aria-label", "Read individual passages");
+      for (const chunk of hit.chunk_ids) {
+        const member = node("button", chunk, "source");
+        member.setAttribute("aria-label", "Read passage " + chunk);
+        member.onclick = () => readHit({path, chunk_id: chunk, evidence_ref: hit.evidence_refs[chunk]}, member);
+        members.append(member);
+      }
+      const block = node("div");
+      block.append(button, members);
+      return block;
     }
 
     group.append(excerpt(ordered[0]));
@@ -225,7 +209,7 @@ function catalogReferences(catalog) {
     button.type = "button";
     button.title = doc.path;
     button.setAttribute("aria-label", "Open " + doc.path);
-    button.onclick = () => read(doc.path);
+    button.onclick = () => readHit(doc, button);
     return button;
   };
   const visible = catalog.op === "count" ? 1 : 3;
@@ -243,7 +227,7 @@ function catalogReferences(catalog) {
 }
 function citationButton(citation) {
   const b = node("button", nameOf(citation.path) + " · " + citation.chunk_id, "source");
-  b.onclick = () => read(citation.path, [citation.chunk_id]);
+  b.onclick = () => readHit(citation, b);
   return b;
 }
 const chatPanel = document.querySelector(".chat-tools");
@@ -415,31 +399,5 @@ resetChat.onclick = async () => {
     send.disabled = false;
   }
 };
-let timer;
-async function importStatus(job) {
-  clearTimeout(timer);
-  $("importForm").querySelector("button").disabled = job.running;
-  $("importProgress").hidden = !job.running;
-  if (job.running) {
-    $("importProgress").max = job.total || 1;
-    if (job.total) $("importProgress").value = job.files.length;
-    else $("importProgress").removeAttribute("value");
-  }
-  $("importStatus").textContent = job.error || (job.running ? "Indexing " + (job.current || "folder…") :
-    job.files.length ? "Import finished." : "");
-  $("importFiles").replaceChildren(...job.files.map(f => node("p", nameOf(f.path) + " — " +
-    (f.error || (f.unchanged ? "Unchanged · " : "") + f.count + (f.count === 1 ? " passage" : " passages")),"row")));
-  if (job.running) timer = setTimeout(async () => {
-    try { await importStatus(await api("/api/import")); }
-    catch (e) { $("importStatus").textContent = e.message; $("importForm").querySelector("button").disabled = false; }
-  },600);
-  else if (job.files.length) await library();
-}
-$("importForm").onsubmit = async e => {
-  e.preventDefault();
-  try { await importStatus(await api("/api/import",{path:$("path").value})); }
-  catch (err) { $("importStatus").textContent = err.message; }
-};
 library();
 api("/api/conversation").then(renderTurns).catch(e => $("chatStatus").textContent = e.message);
-api("/api/import").then(importStatus).catch(e => $("importStatus").textContent = e.message);

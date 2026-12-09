@@ -66,9 +66,8 @@ def matching_rows(db, filters, within, allowed_paths):
         if component:
 
             def in_folder(row, name):
-                return any(
-                    part.casefold() == name for part in PureWindowsPath(row["path"]).parent.parts
-                )
+                parts = row.get("folder", PureWindowsPath(row["path"]).parent.parts)
+                return any(part.casefold() == name for part in parts)
 
             found = [row for row in rows if in_folder(row, component)]
             if not found and component in LANGUAGES:

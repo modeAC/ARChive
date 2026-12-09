@@ -220,20 +220,22 @@ __marimo__/
 
 # Local archive data and workstation metadata
 /ex_lancedb/
+/*.history/
+/*.collection.sqlite3*
 .DS_Store
 
 # Local development materials
-/docs/*
-!/docs/assets/
-/docs/assets/*
-!/docs/assets/archive-readme.png
-!/docs/assets/archive-readme-wordmark.png
-!/docs/assets/archive-linkedin-cover.png
-!/docs/assets/archive-ui-demo.mp4
+/docs/
 /benchmarks/
 /examples/
+/search_quality_audit/
+/proposals/
 /tests/
 /test_corpus/
 /TODO
 /TODO.md
 /DESIGN.md
+
+# Build the local Word editor with npm ci and npm run build.
+/frontend/docx-editor/node_modules/
+/static/docx-editor/
