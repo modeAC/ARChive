@@ -19,6 +19,35 @@ async function updateModelStatus() {
   setTimeout(updateModelStatus, 10000);
 }
 updateModelStatus();
+const embeddingToggle = $("embeddingToggle");
+const embeddingStatus = $("embeddingStatus");
+let embeddingsEnabled, embeddingUpdate = 0, embeddingTimer;
+async function updateEmbeddings(enabled) {
+  clearTimeout(embeddingTimer);
+  const update = ++embeddingUpdate;
+  if (enabled !== undefined) embeddingToggle.disabled = true;
+  try {
+    const state = await api("/api/embeddings", enabled === undefined ? undefined : {enabled});
+    if (update !== embeddingUpdate) return;
+    embeddingsEnabled = state.enabled;
+    embeddingToggle.setAttribute("aria-pressed", String(state.enabled));
+    embeddingToggle.dataset.state = state.state;
+    embeddingToggle.title = state.message || (state.enabled ? "Turn embeddings off" : "Turn embeddings on");
+    const label = {loading: "Loading", ready: "Ready", off: "Off", unavailable: "Unavailable"}[state.state] || "Checking";
+    if (embeddingStatus.textContent !== label) embeddingStatus.textContent = label;
+  } catch (error) {
+    if (update !== embeddingUpdate) return;
+    embeddingToggle.title = error.message;
+    if (embeddingStatus.textContent !== "Unavailable") embeddingStatus.textContent = "Unavailable";
+  } finally {
+    if (update === embeddingUpdate) {
+      embeddingToggle.disabled = embeddingsEnabled === undefined;
+      embeddingTimer = setTimeout(() => updateEmbeddings(), 4000);
+    }
+  }
+}
+embeddingToggle.onclick = () => updateEmbeddings(!embeddingsEnabled);
+updateEmbeddings();
 function node(tag, text, cls) {
   const el = document.createElement(tag);
   if (text !== undefined) el.textContent = text;

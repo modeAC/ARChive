@@ -2,6 +2,8 @@
   const section = document.getElementById("collection");
   const tree = document.getElementById("collectionTree");
   const detail = document.getElementById("collectionDetail");
+  const sidebarContent = document.getElementById("collectionSidebarContent");
+  const sidebarToggle = document.getElementById("collectionSidebarToggle");
   const narrow = matchMedia("(max-width:600px)");
   const folderKey = parts => "folder:" + JSON.stringify(parts);
   const itemKey = id => "file:" + id;
@@ -15,6 +17,33 @@
   let selection = rootKey, mode = "", expanded = new Set([rootKey]), treeScroll = 0, treeReturn = null;
   let generation = 0, previewGeneration = 0, operation, undo;
   let staged = [], destination = [], job = null, pollTimer, pollGeneration = 0, importing = false, picking = false;
+
+  function preference(key) {
+    try { return JSON.parse(localStorage.getItem("archive.collection." + key)); }
+    catch { return null; }
+  }
+  function savePreference(key, value) {
+    try { localStorage.setItem("archive.collection." + key, JSON.stringify(value)); }
+    catch { /* Keep the current layout when storage is unavailable. */ }
+  }
+  const priorFolders = preference("expanded");
+  if (Array.isArray(priorFolders)) expanded = new Set(priorFolders.filter(key => typeof key === "string"));
+  const editorFolders = new Map(Object.entries(preference("editor-folders") || {}));
+  let sidebarCollapsed = preference("sidebar");
+  function setSidebarCollapsed(collapsed) {
+    sidebarCollapsed = collapsed;
+    savePreference("sidebar", collapsed);
+    renderSidebar();
+  }
+  function renderSidebar() {
+    const collapsed = sidebarCollapsed === true;
+    sidebarContent.hidden = collapsed;
+    sidebarToggle.closest("aside").dataset.collapsed = String(collapsed);
+    sidebarToggle.setAttribute("aria-expanded", String(!collapsed));
+    sidebarToggle.querySelector("span").textContent = collapsed ? "Expand Collection" : "Collapse Collection";
+  }
+  sidebarToggle.onclick = () => setSidebarCollapsed(!sidebarContent.hidden);
+  renderSidebar();
 
   function el(tag, text, cls) {
     const result = document.createElement(tag);
@@ -76,19 +105,30 @@
     for (let i = 0; i <= folder.length; i++) expanded.add(folderKey(folder.slice(0,i)));
   }
   function treeElement(key) { return tree.querySelector('[data-key="' + CSS.escape(key) + '"]'); }
+  function selectedTreeRow() {
+    const visible = treeElement(selection);
+    if (visible) return visible;
+    const folder = folderOf();
+    for (let depth = folder.length; depth >= 0; depth--) {
+      const row = treeElement(folderKey(folder.slice(0, depth)));
+      if (row) return row;
+    }
+  }
   function currentTreeControl() {
+    if (sidebarContent.hidden) return sidebarToggle;
     if (mode === "trash") return $("collectionTrash");
     if (mode === "pages") return $("collectionPages");
-    return treeElement(selection) || treeElement(rootKey);
+    return selectedTreeRow();
   }
   function indicateSelection() {
     const auxiliary = mode === "trash" || mode === "pages";
+    const focusable = selectedTreeRow();
     $("collectionTrash").setAttribute("aria-current", String(mode === "trash"));
     $("collectionPages").setAttribute("aria-current", String(mode === "pages"));
     for (const row of tree.querySelectorAll("[role=treeitem]")) {
       const selected = row.dataset.key === selection;
       row.setAttribute("aria-selected", String(!auxiliary && selected));
-      row.tabIndex = selected ? 0 : -1;
+      row.tabIndex = row === focusable ? 0 : -1;
     }
   }
   function renderTree() {
@@ -177,7 +217,7 @@
   function toggle(key) {
     if (expanded.has(key)) expanded.delete(key);
     else expanded.add(key);
-    select(key, {panel:false,focus:false});
+    savePreference("expanded", [...expanded]);
     renderTree();
     treeElement(key)?.focus({preventScroll:true});
   }
@@ -490,7 +530,7 @@
       if (!folderChildren.has(selection) && (!selected || selected.trashed)) {
         selection = rootKey;
         if (["move","tags","delete"].includes(mode)) mode = "";
-      } else if (selected) expandPath(selected.folder);
+      }
       $("collectionCount").textContent = countLabel(items.filter(i=>!i.trashed).length,"file") + " · " + countLabel(folders.length-1,"folder");
       $("collectionTrashCount").textContent = items.filter(i=>i.trashed).length;
       renderTree();
@@ -813,6 +853,13 @@
   });
   window.archiveCollection = {
     refresh,
+    sidebarCollapsed: () => sidebarCollapsed,
+    setSidebarCollapsed,
+    editorFolderOpen(parts) { return editorFolders.get(folderKey(parts)); },
+    setEditorFolderOpen(parts, open) {
+      editorFolders.set(folderKey(parts), open);
+      savePreference("editor-folders", Object.fromEntries(editorFolders));
+    },
     async enter() {
       const loaded = await refresh();
       if (loaded && mode === "import" && !detail.childElementCount) renderDetail();

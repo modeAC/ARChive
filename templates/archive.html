@@ -13,7 +13,11 @@
 <header><div class="brand"><img class="mark" src="/static/archive-mark.svg" alt="" width="32" height="32"> ARChive</div>
 <nav aria-label="Workspace">
 <button data-view="search" aria-current="page">Search</button><button data-view="chat">Chat</button><button data-view="collection">Collection</button>
-</nav><span id="modelStatus" role="status">Checking chat model…</span></header>
+</nav><div class="workspace-models">
+  <span id="modelStatus" role="status">Checking chat model…</span>
+  <button type="button" id="embeddingToggle" aria-pressed="false" aria-describedby="embeddingStatus" disabled>Embeddings</button>
+  <span id="embeddingStatus" role="status">Checking</span>
+</div></header>
 <main id="workspace" tabindex="-1">
 <aside class="catalogue" aria-label="Collection">
   <details id="collectionPanel" open>

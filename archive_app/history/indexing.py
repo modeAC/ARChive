@@ -9,8 +9,9 @@ from threading import Lock
 
 import numpy as np
 
+from archive_app.embedding_worker import EmbeddingUnavailable
 from archive_app.document_metadata import chunk_metadata, file_language
-from archive_app.history import docx
+from archive_app.history import docx, word_index, word_projections
 from archive_app.history.store import HistoryError, Store, run_operation
 from archive_app.importer import _previous_vectors
 from archive_app.memory_guard import check_memory
@@ -21,15 +22,18 @@ from config import config
 _worker_lock = Lock()
 
 
-def _claim(store):
+def _claim(store, after):
     with store.connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         job = conn.execute(
             """SELECT j.id, j.frozen, j.revision_id, r.digest, r.document_id,
-                      r.source_birthtime, r.source_mtime, d.path, d.index_path, d.kind
+                      r.source_birthtime, r.source_mtime, d.path, d.index_path, d.kind,
+                      published.revision_id AS indexed_revision
                FROM jobs j JOIN revisions r ON r.id=j.revision_id
                JOIN documents d ON d.id=r.document_id
-               WHERE j.status IN ('pending','running') ORDER BY j.id LIMIT 1"""
+               LEFT JOIN jobs published ON published.id=d.indexed_job
+               WHERE j.id > ? AND j.status IN ('pending','running') ORDER BY j.id LIMIT 1""",
+            (after,),
         ).fetchone()
         if job:
             conn.execute("UPDATE jobs SET status='running',error=NULL WHERE id=?", (job["id"],))
@@ -53,16 +57,43 @@ def _freeze(store, db, job, processor):
         )
         rows = []
         if not empty_page:
-            vectors = _previous_vectors(db, job["index_path"], key) if key is not None else {}
-            rows = processor.process_document(str(snapshot), cached_vectors=vectors)
+            is_word = snapshot.suffix.lower() == ".docx"
+            rows = None
+            if is_word:
+                revision = store.revision(job["document_id"], job["revision_id"])
+                try:
+                    if revision["parent"]:
+                        parent = store.revision(job["document_id"], revision["parent"])
+                        word_projections.revision_diff(store, parent, revision, snapshot)
+                    if getattr(processor, "supports_docx_pages", False) is True:
+                        if not revision["parent"]:
+                            rows = word_index.reuse_matching_rows(
+                                db, job["index_path"], revision["digest"], key
+                            ) or None
+                        if rows is None:
+                            vectors = _previous_vectors(db, job["index_path"], key) if key else {}
+                            rows = word_index.build_rows(
+                                store, db, job, revision, snapshot, processor, key, vectors
+                            )
+                except word_projections.ProjectionUnavailable as exc:
+                    logging.info(
+                        "Using full Word extraction for revision %s: %s",
+                        job["revision_id"],
+                        exc,
+                    )
+            if rows is None:
+                vectors = _previous_vectors(db, job["index_path"], key) if key else {}
+                rows = processor.process_document(str(snapshot), cached_vectors=vectors)
             if not rows:
                 empty_word = (
-                    snapshot.suffix.lower() == ".docx"
+                    is_word
                     and snapshot.stat().st_size <= docx.LIMIT
                     and not docx.qualify(snapshot.read_bytes())
                 )
                 if not empty_word:
                     raise ValueError("No readable passages found.")
+            if rows and processor.cache_key != key:
+                raise EmbeddingUnavailable("The embedding processor changed while indexing.")
         lang = file_language(snapshot) if rows and not is_page else None
 
     receipt = {"processor": key, "sha256": job["digest"], "count": len(rows)}
@@ -166,12 +197,25 @@ def drain_jobs(db, processor, publish_lock=None):
     store = Store(db.db.uri)
     if not store.path.is_file():
         return True
+    deferred = False
     with _worker_lock:
-        while job := _claim(store):
+        after = 0
+        while job := _claim(store, after):
+            after = job["id"]
             try:
                 if not job["frozen"]:
                     _freeze(store, db, job, processor)
                 _publish(store, db, job, publish_lock)
+            except (EmbeddingUnavailable, MemoryError) as exc:
+                with store.connect() as conn:
+                    conn.execute(
+                        "UPDATE jobs SET status='pending',error=? WHERE id=?",
+                        (str(exc), job["id"]),
+                    )
+                if isinstance(exc, word_projections.ProjectionDeferred):
+                    deferred = True
+                    continue
+                return False
             except Exception as exc:
                 logging.exception("Indexing failed for revision %s", job["revision_id"])
                 with store.connect() as conn:
@@ -181,7 +225,7 @@ def drain_jobs(db, processor, publish_lock=None):
                     )
                 if isinstance(exc, MemoryError) or "out of memory" in str(exc).lower():
                     return False
-        return True
+    return not deferred
 
 
 def retry_job(store, document_id, revision_id, operation_id):

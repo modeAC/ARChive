@@ -1,0 +1,280 @@
+"""Own one replaceable embedding process for the local web application."""
+
+import hashlib
+import logging
+import os
+import socket
+import subprocess
+import sys
+from multiprocessing.connection import Connection
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock, Thread
+from time import monotonic
+
+import psutil
+
+from archive_app.embedding import Embedder
+from archive_app.memory_guard import MIB, check_memory, kill_worker
+from config import config
+
+QUERY_TIMEOUT = 45
+INDEX_TIMEOUT = 600
+
+
+class EmbeddingUnavailable(RuntimeError):
+    """A vector operation can be retried after restarting or enabling embeddings."""
+
+
+def _check_worker_memory(server_pid):
+    # Leave room for the web process and shed this worker before the global guard.
+    return check_memory(
+        psutil.Process(server_pid),
+        include_children=True,
+        reserve_extra=256 * MIB,
+        limit_margin=128 * MIB,
+    )
+
+
+def _command(fd):
+    return [sys.executable, "-m", "archive_app.embedding_worker", str(fd)]
+
+
+def worker_main(fd):
+    os.set_inheritable(fd, False)
+    with Connection(fd) as channel:
+        try:
+            settings = channel.recv()
+            server_pid = os.getppid()
+            processor = Embedder(settings, memory_check=lambda: _check_worker_memory(server_pid))
+            processor.model  # Warm the real model in this process before accepting requests.
+            channel.send(("ready", processor.cache_key))
+        except EOFError:
+            return
+        except Exception as exc:
+            channel.send(("unavailable", str(exc) or type(exc).__name__))
+            return
+
+        while True:
+            try:
+                method, args, kwargs = channel.recv()
+            except EOFError:
+                return
+            try:
+                if method not in {"process_document", "process_documents", "process_query"}:
+                    raise ValueError("Unknown embedding operation.")
+                response = ("result", getattr(processor, method)(*args, **kwargs))
+            except Exception as exc:
+                message = str(exc) or type(exc).__name__
+                if isinstance(exc, MemoryError) or "out of memory" in message.lower():
+                    channel.send(("unavailable", message))
+                    return
+                response = ("invalid" if isinstance(exc, ValueError) else "error", message)
+            channel.send(response)
+
+
+class ManagedEmbedder:
+    supports_docx_pages = True
+
+    def __init__(self, settings=config, on_ready=None):
+        self.settings = settings
+        archive = Path(settings.database_path).resolve()
+        self.preference = archive.with_name(f"{archive.name}.history") / "embeddings-enabled"
+        self._on_ready = on_ready
+        try:
+            self._enabled = self.preference.read_text().strip() != "off"
+        except FileNotFoundError:
+            self._enabled = True
+        self._state = "loading" if self._enabled else "off"
+        self._message = None
+        self._key = "pending:" + hashlib.sha256(repr(settings).encode()).hexdigest()
+        self._worker = None
+        self._request_deadline = None
+        self._lock = Lock()
+        self._calls = Lock()
+
+    @property
+    def cache_key(self):
+        """Do not import PyTorch or start a worker when creating a revision receipt."""
+        with self._lock:
+            return self._key
+
+    def status(self):
+        with self._lock:
+            return self._status_locked()
+
+    def _status_locked(self):
+        status = {"enabled": self._enabled, "state": self._state}
+        if self._message:
+            status["message"] = self._message
+        return status
+
+    def start(self):
+        with self._lock:
+            if self._enabled and self._worker is None:
+                self._start_locked()
+
+    def set_enabled(self, enabled):
+        with self._lock:
+            if self._enabled != enabled:
+                self.preference.parent.mkdir(parents=True, exist_ok=True)
+                temp = None
+                try:
+                    with NamedTemporaryFile(
+                        mode="w", dir=self.preference.parent, delete=False
+                    ) as file:
+                        temp = Path(file.name)
+                        file.write("on\n" if enabled else "off\n")
+                    temp.replace(self.preference)
+                finally:
+                    if temp:
+                        temp.unlink(missing_ok=True)
+                self._enabled = enabled
+            if enabled:
+                if self._worker is None:
+                    self._start_locked()
+            else:
+                self._stop_locked("off")
+            return self._status_locked()
+
+    def close(self):
+        with self._lock:
+            self._stop_locked("off")
+
+    def _start_locked(self):
+        self._state, self._message = "loading", None
+        process = channel = None
+        try:
+            _check_worker_memory(os.getpid())
+            parent, child = socket.socketpair()
+            with child:
+                channel = Connection(parent.detach())
+                fd = child.fileno()
+                process = subprocess.Popen(_command(fd), pass_fds=(fd,))
+                channel.send(self.settings)
+        except (OSError, psutil.Error, MemoryError, ValueError) as exc:
+            if channel:
+                channel.close()
+            if process:
+                kill_worker(process.pid)
+                process.wait()
+            self._state, self._message = "unavailable", str(exc) or type(exc).__name__
+            return
+        self._worker = process, channel
+        Thread(target=self._watch, args=(self._worker,), daemon=True).start()
+
+    def _stop_locked(self, state, message=None):
+        self._state, self._message = state, message
+        self._request_deadline = None
+        if self._worker is not None:
+            process, channel = self._worker
+            self._worker = None
+            if process.poll() is None:
+                kill_worker(process.pid)
+                process.wait()
+            channel.close()
+
+    def _watch(self, worker):
+        process, channel = worker
+        deadline = monotonic() + 300
+        while True:
+            ready = False
+            with self._lock:
+                if self._worker is not worker:
+                    return
+                try:
+                    if self._state == "loading" and channel.poll():
+                        kind, message = channel.recv()
+                        if kind != "ready":
+                            self._stop_locked("unavailable", message)
+                            return
+                        self._key = message
+                        self._state = "ready"
+                        ready = True
+                    elif process.poll() is not None:
+                        self._stop_locked(
+                            "unavailable",
+                            "The embedding process stopped. Enable embeddings to retry.",
+                        )
+                        return
+                    elif self._state == "loading" and monotonic() >= deadline:
+                        self._stop_locked(
+                            "unavailable", "The embedding model took too long to load."
+                        )
+                        return
+                    elif self._request_deadline is not None and monotonic() >= self._request_deadline:
+                        self._stop_locked("unavailable", "The embedding request timed out.")
+                        return
+                    _check_worker_memory(os.getpid())
+                except (EOFError, OSError, psutil.Error, MemoryError, ValueError) as exc:
+                    self._stop_locked("unavailable", str(exc) or "The embedding process stopped.")
+                    return
+            if ready and self._on_ready:
+                try:
+                    self._on_ready()
+                except Exception:
+                    logging.exception("Could not resume history after embeddings loaded")
+            try:
+                process.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                pass
+
+    def _unavailable_message(self):
+        if self._message:
+            return self._message
+        if self._state == "off":
+            return "Embeddings are off. Enable them to update search."
+        if self._state == "loading":
+            return "The embedding model is loading. Try again when it is ready."
+        return "The embedding process stopped. Enable embeddings to retry."
+
+    def _call(self, method, *args, **kwargs):
+        # Web searches can hold a publication lock. Do not make a save wait behind indexing.
+        if not self._calls.acquire(blocking=method != "process_query"):
+            raise EmbeddingUnavailable("Embeddings are busy. Try again shortly.")
+        try:
+            with self._lock:
+                if self._state != "ready":
+                    raise EmbeddingUnavailable(self._unavailable_message())
+                worker = self._worker
+                timeout = QUERY_TIMEOUT if method == "process_query" else INDEX_TIMEOUT
+                self._request_deadline = monotonic() + timeout
+            _, channel = worker
+            try:
+                channel.send((method, args, kwargs))
+                kind, value = channel.recv()
+            except (EOFError, OSError) as exc:
+                with self._lock:
+                    if self._worker is worker:
+                        self._stop_locked(
+                            "unavailable",
+                            "The embedding process stopped. Enable embeddings to retry.",
+                        )
+                    raise EmbeddingUnavailable(self._unavailable_message()) from exc
+            with self._lock:
+                if self._worker is not worker:
+                    raise EmbeddingUnavailable(self._unavailable_message())
+                self._request_deadline = None
+                if kind == "unavailable":
+                    self._stop_locked(kind, value)
+                    raise EmbeddingUnavailable(value)
+            if kind == "invalid":
+                raise ValueError(value)
+            if kind != "result":
+                raise RuntimeError(value)
+            return value
+        finally:
+            self._calls.release()
+
+    def process_query(self, query):
+        return self._call("process_query", query)
+
+    def process_document(self, path, **kwargs):
+        return self._call("process_document", path, **kwargs)
+
+    def process_documents(self, paths, *, cached_vectors=None):
+        return self._call("process_documents", paths, cached_vectors=cached_vectors)
+
+
+if __name__ == "__main__":
+    worker_main(int(sys.argv[1]))

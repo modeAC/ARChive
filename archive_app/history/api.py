@@ -1,6 +1,5 @@
 """Local HTTP interface for document snapshots, Markdown pages, and saved citations."""
 
-from difflib import SequenceMatcher
 from pathlib import Path
 from urllib.parse import quote
 
@@ -10,7 +9,7 @@ from werkzeug.utils import secure_filename
 
 from archive_app.collection import visible_pages
 from archive_app.document_metadata import PROJECT_ROOT, is_page_key
-from archive_app.history import docx, markdown_files, file_writes
+from archive_app.history import docx, markdown_files, file_writes, word_projections
 from archive_app.history.evidence import locate_latest, passages, pin, read_citation, read_evidence
 from archive_app.history.indexing import retry_job
 from archive_app.history.store import HistoryError, Store
@@ -80,20 +79,6 @@ def _revision(store, document_id, revision_id):
             except HistoryError:
                 pass  # Older imports can still be downloaded and compared by extracted text.
     return revision
-
-
-def _diff(before, after):
-    hunks = []
-    matcher = SequenceMatcher(None, before, after)
-    for tag, i, j, k, end in matcher.get_opcodes():
-        if tag == "equal":
-            hunks.append({"type": "equal", "text": "".join(before[i:j])})
-        else:
-            if i < j:
-                hunks.append({"type": "removed", "text": "".join(before[i:j])})
-            if k < end:
-                hunks.append({"type": "added", "text": "".join(after[k:end])})
-    return hunks
 
 
 def history_blueprint(get_db, get_processor, wake, publish_lock, formats):
@@ -285,6 +270,22 @@ def history_blueprint(get_db, get_processor, wake, publish_lock, formats):
         ids = [request.args.get(key) for key in ("from", "to")]
         if not all(ids):
             raise HistoryError(400, "missing_revision", "Supply both revision IDs.")
+        with history.connect() as conn:
+            doc = conn.execute("SELECT path FROM documents WHERE id=?", (d,)).fetchone()
+        if doc and Path(doc["path"]).suffix.lower() == ".docx":
+            before, after = (history.revision(d, revision) for revision in ids)
+            try:
+                comparison = word_projections.revision_diff(history, before, after)
+            except word_projections.ProjectionUnavailable as exc:
+                raise HistoryError(422, "word_comparison_unavailable", str(exc)) from exc
+            return jsonify(
+                **{"from": ids[0], "to": ids[1]},
+                source="docx",
+                status="complete",
+                extractions=[before["default_job"], after["default_job"]],
+                bytes_changed=before["digest"] != after["digest"],
+                **comparison,
+            )
         revisions = [_revision(history, d, rev) for rev in ids]
         result = {"from": ids[0], "to": ids[1], "extractions": [r["extraction"] for r in revisions]}
         texts = []
@@ -305,7 +306,7 @@ def history_blueprint(get_db, get_processor, wake, publish_lock, formats):
             **result,
             status="complete",
             bytes_changed=revisions[0]["digest"] != revisions[1]["digest"],
-            hunks=_diff(*texts),
+            hunks=word_projections.diff_hunks(*texts),
         )
 
     @bp.get("/evidence/<ref>")

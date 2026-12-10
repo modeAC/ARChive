@@ -70,9 +70,13 @@ def chunk_document(
 
 
 class Embedder:
-    def __init__(self, settings=config, model_lock=None):
+    def __init__(self, settings=config, model_lock=None, memory_check=None):
         self.settings = settings
         self.model_lock = model_lock if model_lock is not None else nullcontext()
+        self.memory_check = memory_check
+
+    def _memory_headroom(self):
+        return self.memory_check() if self.memory_check is not None else check_memory()
 
     @cached_property
     def device_type(self):
@@ -154,11 +158,11 @@ class Embedder:
 
     @cached_property
     def model(self):
-        check_memory()
+        self._memory_headroom()
         import torch
         from sentence_transformers import SentenceTransformer
 
-        headroom = check_memory()
+        headroom = self._memory_headroom()
         if torch.backends.mps.is_available():
             _limit_mps_allocations(headroom)
         options = {} if self.precision == "model" else {"model_kwargs": {"dtype": self.precision}}
@@ -187,7 +191,7 @@ class Embedder:
 
     def _encode(self, texts, **kwargs):
         model = self.model
-        headroom = check_memory()
+        headroom = self._memory_headroom()
         if getattr(getattr(model, "device", None), "type", None) == "mps":
             _limit_mps_allocations(headroom)
         return model.encode(texts, **kwargs)
@@ -211,7 +215,20 @@ class Embedder:
         self, path: str, *, max_tokens=None, merge_peers=None, cached_vectors=None
     ):
         rows = self.chunks(path, max_tokens=max_tokens, merge_peers=merge_peers)
+        self._embed_rows(rows, dict(cached_vectors or {}))
+        return rows
+
+    def process_documents(self, paths, *, cached_vectors=None):
+        """Chunk related snapshots in order and encode each distinct input once."""
         vectors = dict(cached_vectors or {})
+        documents = []
+        for path in paths:
+            rows = self.chunks(path)
+            self._embed_rows(rows, vectors)
+            documents.append(rows)
+        return documents
+
+    def _embed_rows(self, rows, vectors):
         # Group similar lengths to limit padding, retaining passage order in rows.
         missing = dict.fromkeys(
             r["embedding_text"] for r in rows if r["embedding_text"] not in vectors
@@ -225,4 +242,3 @@ class Embedder:
             vectors.update(zip(batch, encoded, strict=True))
         for row in rows:
             row["vector"] = vectors[row["embedding_text"]]
-        return rows

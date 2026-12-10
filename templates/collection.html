@@ -24,9 +24,14 @@
   <div id="collectionNotice" class="collection-notice" hidden><span role="status" id="collectionMessage"></span><span id="collectionNoticeActions"></span></div>
   <div class="collection-columns">
     <aside aria-label="Collection sidebar" class="collection-sidebar">
-      <div class="collection-navhead"><h2>Folder tree</h2><button type="button" id="collectionPages" class="collection-link"><svg aria-hidden="true"><use href="#col-file"/></svg>Pages</button></div>
-      <div id="collectionTree" role="tree" aria-label="Files and folders"></div>
-      <button type="button" id="collectionTrash"><svg aria-hidden="true"><use href="#col-trash"/></svg>Trash <span id="collectionTrashCount"></span></button>
+      <button type="button" id="collectionSidebarToggle" class="collection-sidebar-toggle" aria-controls="collectionSidebarContent" aria-expanded="true">
+        <svg aria-hidden="true"><use href="#col-chevron"/></svg><span>Collapse Collection</span>
+      </button>
+      <div id="collectionSidebarContent" class="collection-sidebar-content">
+        <div class="collection-navhead"><h2>Folder tree</h2><button type="button" id="collectionPages" class="collection-link"><svg aria-hidden="true"><use href="#col-file"/></svg>Pages</button></div>
+        <div id="collectionTree" role="tree" aria-label="Files and folders"></div>
+        <button type="button" id="collectionTrash"><svg aria-hidden="true"><use href="#col-trash"/></svg>Trash <span id="collectionTrashCount"></span></button>
+      </div>
     </aside>
     <section class="collection-detail" aria-label="Selection">
       <button type="button" id="collectionBack" class="collection-link"><svg aria-hidden="true"><use href="#col-back"/></svg>Folder tree</button>

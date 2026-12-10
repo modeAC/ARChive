@@ -1,0 +1,22 @@
+.docx-editor {
+  --doc-surface: #fff;
+  --doc-border: #d4d7d6;
+  --doc-text: #262c29;
+}
+
+.docx-editor .docx-toolbar {
+  margin: 8px 16px;
+  background: #edf1ef;
+  border-radius: 6px;
+}
+
+.docx-editor .docx-editor-shell__canvas {
+  background: #eff1f0;
+}
+
+@media (max-width: 600px) {
+  .docx-editor .docx-toolbar {
+    margin: 5px 8px;
+    padding-inline: 4px;
+  }
+}

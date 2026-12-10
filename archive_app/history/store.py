@@ -15,7 +15,7 @@ from uuid import uuid4
 from archive_app.memory_guard import check_memory
 
 BLOCK = 1024 * 1024
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 FILE_LOCK = RLock()
 _INITIALIZE = Lock()
 
@@ -180,7 +180,7 @@ class Store:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in (0, 1, 2):
+            if version in (0, 1, 2, 3):
                 with _INITIALIZE:
                     # WAL permits simultaneous original downloads and capture/index writes.
                     conn.execute("PRAGMA journal_mode=WAL")
@@ -215,8 +215,14 @@ class Store:
                             id TEXT PRIMARY KEY, signature TEXT NOT NULL, target TEXT NOT NULL UNIQUE,
                             stage TEXT NOT NULL, expected TEXT, content BLOB NOT NULL, details TEXT NOT NULL)"""
                         )
-                        conn.execute("PRAGMA user_version=3")
-                        version = 3
+                    if version < 4:
+                        conn.execute(
+                            """CREATE TABLE IF NOT EXISTS docx_projections (
+                            digest TEXT NOT NULL REFERENCES blobs(digest),
+                            kind TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (digest, kind))"""
+                        )
+                        conn.execute("PRAGMA user_version=4")
+                        version = 4
                     conn.commit()
             if version != SCHEMA_VERSION:
                 raise HistoryError(

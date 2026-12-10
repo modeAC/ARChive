@@ -6,6 +6,11 @@
   const body = byId("readerContent");
   const tabs = byId("readerTabs");
   const footer = byId("readerFoot");
+  const wordActions = byId("readerWordActions");
+  const collectionPane = byId("readerCollection");
+  const collectionToggle = byId("readerCollectionToggle");
+  const collectionTree = byId("readerCollectionTree");
+  const narrowEditor = matchMedia("(max-width: 760px)");
   const status = byId("readerStatus");
   const H = "/api/history";
   const date = new Intl.DateTimeFormat(undefined, {dateStyle: "medium", timeStyle: "short"});
@@ -20,7 +25,7 @@
   const liveURL = path => "/api/document?" + new URLSearchParams({path});
   const citeURL = id => "/history/citations/" + enc(id);
   const citeAPI = id => H + "/citations/" + enc(id);
-  let s, opener, openerPath, poll, lastPin;
+  let s, opener, openerPath, poll, lastPin, mobileCollectionOpen = false;
 
   function el(tag, text, cls) {
     const e = document.createElement(tag);
@@ -86,6 +91,10 @@
   function closeNow() {
     clearTimeout(poll);
     viewport.querySelectorAll(".rd-word-frame").forEach(f => f.remove());
+    body.replaceChildren();
+    wordActions.replaceChildren();
+    collectionTree.replaceChildren();
+    mobileCollectionOpen = false;
     s = null;
     dialog.close();
     if (opener?.isConnected) focus(opener);
@@ -177,6 +186,8 @@
       }
       if (!state.draft) state.view = opts.citation ? "revision" : "read";
       draw();
+      if (opts.comparison && state.rev) await compare(opts.comparison.from, opts.comparison.to);
+      if (s !== state) return;
       if (frozen || state.legacy) scrollMatch();
       if (state.draft) focus(byId("rdTitle"));
     } catch (err) {
@@ -280,7 +291,7 @@
   }
   function renderHeader() {
     const c = s.context || {}, draft = s.view === "editor", page = (draft && !s.word) || c.kind === "page";
-    const title = draft ? (s.draft.base ? editLabel() : "New Document") :
+    const title = draft ? (s.word ? s.word.current.title : s.draft.base ? editLabel() : "New Document") :
       s.rev?.title || c.title || s.opts.title || (s.path || "").split(/[\\/]/).pop() || "Saved citation";
     byId("readerName").textContent = title;
     byId("readerFormat").textContent = s.word ? "DOCX" : page ? "MD" : (title.match(/\.([\w]{1,6})$/)?.[1] || "DOC").toUpperCase();
@@ -295,8 +306,10 @@
   function draw() {
     clearTimeout(poll);
     if (!s || !dialog.open) return;
+    dialog.dataset.wordWorkspace = String(s.view === "editor" && !!s.word);
+    collectionPane.hidden = dialog.dataset.wordWorkspace !== "true" || !!s.panel;
     renderHeader();
-    tabs.replaceChildren(); body.replaceChildren(); footer.replaceChildren();
+    tabs.replaceChildren(); body.replaceChildren(); footer.replaceChildren(); wordActions.replaceChildren();
     status.textContent = s.message || "";
     body.className = "";
     if (s.word) s.word.frame.hidden = !!s.panel || s.view !== "editor";
@@ -316,9 +329,11 @@
     }
     tabs.hidden = !tabs.childElementCount;
     footer.hidden = !footer.childElementCount;
+    wordActions.hidden = !wordActions.childElementCount;
     body.inert = !!s.busy;
     tabs.inert = !!s.busy;
     footer.inert = !!s.busy;
+    wordActions.inert = !!s.busy;
     if (!s.busy && !s.panel && ["read", "revision", "history"].includes(s.view)) watchIndex();
   }
   function renderTabs() {
@@ -412,7 +427,9 @@
       box.append(el("p", "Revision saved. Search update failed."), r.error ? el("small", r.error) : "",
         button("Retry indexing", () => retryIndex(r.id)));
     } else if (["pending", "running"].includes(index) || !r.extraction) {
-      box.append(el("p", "Updating search for revision " + r.ordinal + "…"));
+      if (index === "pending" && r.error) {
+        box.append(el("p", "Revision saved. Search update is waiting."), el("small", r.error));
+      } else box.append(el("p", "Updating search for revision " + r.ordinal + "…"));
     }
     if (r.id === c.head && c.indexed_revision && c.indexed_revision !== c.head)
       box.append(el("small", "Search currently uses revision " + ord(c.indexed_revision) + "."));
@@ -719,8 +736,10 @@
     box.append(button("Back to revision " + s.rev.ordinal, () => {
       s.request++; s.view = "revision"; draw(); viewport.scrollTop = s.scrolls.revision || 0;
       focus(body.querySelector(".rd-detail h3"));
-    }, "rd-text"), el("small", editableMarkdown() ? "Markdown changes" : "Extracted text changes", "rd-eyebrow"),
+    }, "rd-text"), el("small", data.source === "docx" ? "Word document changes" :
+      editableMarkdown() ? "Markdown changes" : "Extracted text changes", "rd-eyebrow"),
       heading("Revision " + ord(from) + " → Revision " + ord(to)));
+    for (const warning of data.warnings || []) box.append(el("p", warning, "rd-warning"));
     if (s.citation) box.append(citationQuote());
     if (s.latest?.status === "missing")
       box.append(el("p", "Quote not found in revision " + ord(s.latest.head) + ". Your citation opens revision " + s.citation.ordinal + ".", "rd-warning"));
@@ -879,16 +898,93 @@
   }
   function renderWordEditor() {
     if (!s.word.frame.isConnected) viewport.append(s.word.frame);
+    renderWordCollection();
     if (s.draft.restoredFrom) footer.append(el("span", draftStatus(), "rd-meta"));
-    footer.append(group("rd-actions", button("Insert citation", insertPrompt)),
-      group("rd-actions", button("Save As…", () => saveWord(true)), button("Save", () => saveWord(false), "primary")));
+    if (s.word.comparison) {
+      wordActions.append(button("View changes", event => {
+        const prior = s;
+        load({path: prior.path, comparison: prior.word.comparison}, event.currentTarget, prior);
+      }));
+    }
+    wordActions.append(button("Insert citation", insertPrompt),
+      button("Save As…", () => saveWord(true)), button("Save", () => saveWord(false), "primary"));
   }
+  function renderWordCollection() {
+    const archive = window.archiveCollection;
+    const state = s;
+    const path = state.path;
+    const collapsed = narrowEditor.matches ? !mobileCollectionOpen : archive?.sidebarCollapsed() === true;
+    collectionPane.dataset.collapsed = String(collapsed);
+    collectionToggle.setAttribute("aria-expanded", String(!collapsed));
+    collectionToggle.querySelector("span").textContent = collapsed ? "Expand Collection" : "Collapse Collection";
+    collectionTree.hidden = collapsed;
+    if (collapsed || collectionTree.dataset.path === path && collectionTree.childElementCount) return;
+    collectionTree.dataset.path = path;
+    collectionTree.replaceChildren(el("p", "Loading files…"));
+    api("/api/collection").then(data => {
+      if (s?.path !== path || collectionTree.dataset.path !== path || !s?.word) return;
+      const root = {folders: new Map(), items: []};
+      function folder(parts) {
+        let node = root;
+        for (const part of parts) {
+          if (!node.folders.has(part)) node.folders.set(part, {folders: new Map(), items: []});
+          node = node.folders.get(part);
+        }
+        return node;
+      }
+      for (const parts of data.folders) folder(parts);
+      for (const item of data.items) if (!item.trashed) folder(item.folder).items.push(item);
+      const activeFolder = data.items.find(item => item.path === path)?.folder || [];
+      function branch(node, parts) {
+        const rows = document.createDocumentFragment();
+        const folders = [...node.folders.keys()].sort((a, b) => a.localeCompare(b));
+        for (const name of folders) {
+          const child = [...parts, name];
+          const entry = el("details");
+          const summary = el("summary", name);
+          entry.open = archive?.editorFolderOpen(child) ??
+            child.every((part, index) => part === activeFolder[index]);
+          summary.onclick = () => archive?.setEditorFolderOpen(child, !entry.open);
+          entry.append(summary, branch(node.folders.get(name), child));
+          rows.append(entry);
+        }
+        for (const item of node.items.sort((a, b) => a.title.localeCompare(b.title))) {
+          const row = button(item.filename || item.title,
+            event => { if (item.path !== s.path) open(item, event.currentTarget); });
+          if (item.path === path) row.setAttribute("aria-current", "true");
+          rows.append(row);
+        }
+        return rows;
+      }
+      collectionTree.replaceChildren(branch(root, []));
+    }).catch(() => {
+      if (s?.path !== path) return;
+      collectionTree.replaceChildren(button("Retry loading files", () => {
+        collectionTree.replaceChildren();
+        renderWordCollection();
+      }));
+    });
+  }
+  collectionToggle.onclick = () => {
+    if (narrowEditor.matches) mobileCollectionOpen = !mobileCollectionOpen;
+    else window.archiveCollection?.setSidebarCollapsed(!collectionTree.hidden);
+    renderWordCollection();
+  };
+  narrowEditor.addEventListener("change", () => {
+    mobileCollectionOpen = false;
+    if (s?.word && !collectionPane.hidden) renderWordCollection();
+  });
   function saveWord(asCopy) {
     const word = s.word;
+    const previousHead = word.current.head;
     return write(asCopy ? "copyWord" : "saveWord", word.current.session, {generation: word.generation},
       asCopy ? "Choosing a new file…" : "Saving revision…", result => {
         if (result.cancelled) { announce("Save As cancelled."); return; }
         word.committed(result);
+      if (asCopy) word.comparison = null;
+      else if (!result.unchanged && previousHead !== result.head) {
+        word.comparison = {from: previousHead, to: result.head};
+      }
         s.path = result.index_path; s.panel = null; s.frozen = null;
         s.context = {...result, state: "tracked"};
         s.draft.restoredFrom = null; s.draft.base = result.head; s.draft.title = s.draft.initialTitle = result.title;

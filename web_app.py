@@ -1,3 +1,4 @@
+import atexit
 import json
 import logging
 import secrets
@@ -29,6 +30,7 @@ from archive_app.collection import collection_blueprint, place_import, validate_
 from archive_app.document_llm import local_chat_model
 from archive_app.document_metadata import display_filename, is_page_key
 from archive_app.embedding import Embedder
+from archive_app.embedding_worker import EmbeddingUnavailable, ManagedEmbedder
 from archive_app.history.api import history_blueprint
 from archive_app.history.docx_api import docx_blueprint
 from archive_app.history.evidence import read_citation
@@ -62,6 +64,8 @@ def db():
 
 @cache
 def embedder():
+    if app.config.get("MANAGED_EMBEDDINGS") and hasattr(Embedder, "model"):
+        return ManagedEmbedder(on_ready=wake_history)
     return Embedder(model_lock=model_lock)
 
 
@@ -84,7 +88,8 @@ def _history_worker(index, processor):
             if retry_after:
                 check_memory()
             drained = drain_jobs(index, processor, publish_lock=model_lock)
-            retry_after = None if drained else 5
+            paused = isinstance(processor, ManagedEmbedder) and processor.status()["state"] != "ready"
+            retry_after = None if drained or paused else 5
         except MemoryError:
             retry_after = 5
         except Exception:
@@ -117,6 +122,24 @@ app.register_blueprint(
 
 
 app.register_blueprint(docx_blueprint(lambda: db(), lambda: embedder(), lambda: wake_history(), model_lock))
+
+
+@app.route("/api/embeddings", methods=["GET", "POST"])
+def embedding_status():
+    encoder = embedder()
+    if request.method == "POST":
+        data = request.get_json()
+        if not isinstance(data, dict) or data.keys() != {"enabled"} or type(data["enabled"]) is not bool:
+            abort(400, "Choose whether to enable embeddings.")
+        if not isinstance(encoder, ManagedEmbedder):
+            abort(503, "Embedding controls require the managed web server.")
+        status = encoder.set_enabled(data["enabled"])
+    elif isinstance(encoder, ManagedEmbedder):
+        status = encoder.status()
+    else:
+        # Imported apps and test fixtures can provide an in-process encoder.
+        status = {"enabled": True, "state": "ready"}
+    return jsonify(status), {"Cache-Control": "no-store"}
 
 
 @app.get("/api/model-status")
@@ -216,6 +239,8 @@ def local_request():
 
 @app.errorhandler(Exception)
 def error(exc):
+    if isinstance(exc, EmbeddingUnavailable):
+        return jsonify(code="embeddings_unavailable", error=str(exc)), 503
     if isinstance(exc, HistoryError):
         return jsonify(code=exc.code, message=exc.message, **exc.details), exc.status
     if isinstance(exc, IncompleteCatalogSelection):
@@ -486,6 +511,8 @@ def import_documents(paths, destination=None, retry=None):
                     result["key"] = index.indexed_path(str(file))
             except Exception as exc:
                 result["error"] = str(exc) or type(exc).__name__
+                if isinstance(exc, EmbeddingUnavailable):
+                    raise EmbeddingUnavailable(f"Import paused at {file.name}. {result['error']}") from exc
                 if isinstance(exc, MemoryError) or "out of memory" in str(exc).lower():
                     raise MemoryError(
                         f"Import stopped at {file.name}. {result['error']} Free memory and retry."
@@ -558,5 +585,10 @@ def imports():
 
 
 if __name__ == "__main__":
+    app.config["MANAGED_EMBEDDINGS"] = True
+    encoder = embedder()
+    if isinstance(encoder, ManagedEmbedder):
+        atexit.register(encoder.close)
+        encoder.start()
     resume_history()
     app.run(host="127.0.0.1", port=config.web_port)

@@ -104,14 +104,18 @@ Include this directory and imported originals when backing up the current files.
 
 ### Word editor setup
 
-On a fresh checkout, build the Word editor once with Node.js 20.16+ on the 20.x line or Node.js 22.3+. Run these commands from the repository root.
+Install Node.js 20.16+ on the 20.x line or Node.js 22.3+ (including npm). On a fresh checkout, install the Word editor’s locked Node packages and build its browser assets by running these commands from the repository root:
 
 ```sh
 npm --prefix frontend/docx-editor ci
 npm --prefix frontend/docx-editor run build
 ```
 
-Start Flask as usual. **Collection → Edit DOCX** loads the editor and fonts from the local server. The toolbar supports rich text and **Insert citation** creates an ordinary Word hyperlink to the pinned passage. Search indexes each saved revision in the background. History compares the extracted text and identifies changes that affected only the file bytes.
+Keep Node.js on your path and the installed `frontend/docx-editor/node_modules` directory in place when starting Flask; ARChive uses them to render saved Word pages for indexing. **Collection → Edit DOCX** opens a full-window editor with a formatting toolbar and a Collection column. Collapse the column to the left rail to give the page more room. **Insert citation** creates an ordinary Word hyperlink to a pinned passage.
+
+After saving, **View changes** compares the saved Word revisions even while indexing is pending. When ARChive has compatible rendered pages for both revisions, it rechunks the edited region and two pages on either side, reusing unchanged embeddings. Older revisions without compatible page data can require a full indexing pass. Page numbers follow the bundled editor's layout and fonts.
+
+The **Embeddings** control shows loading and availability separately from the chat model. Embeddings warm up on startup when enabled. Turn them off to unload the model and pause updates that need vectors. Keyword search, saved revisions, and Word editing remain available. Enabling embeddings resumes pending revision work.
 
 The editing limit is 32 MiB per file and 128 MiB expanded. A document with review markup, editing restrictions, embedded objects or a signature opens in the reader with its download action and a reason.
 

@@ -1,14 +1,25 @@
 <dialog id="reader" aria-labelledby="readerName">
   <div class="reader-top">
-    <div class="reader-bar">
-      <div class="reader-type"><span id="readerFormat"></span><span id="readerKind"></span></div>
+    <div class="reader-type"><span id="readerFormat"></span><span id="readerKind"></span></div>
+    <div class="reader-file">
+      <h2 id="readerName" tabindex="-1">Document reader</h2>
+      <p id="readerPath"></p>
+    </div>
+    <div class="reader-controls">
+      <div id="readerWordActions" role="group" aria-label="Word document actions" hidden></div>
       <button type="button" id="closeReader">Close reader</button>
     </div>
-    <h2 id="readerName" tabindex="-1">Document reader</h2>
-    <p id="readerPath"></p>
   </div>
   <div id="readerTabs" role="group" aria-label="Document views"></div>
   <div id="readerStatus" role="status" aria-live="polite"></div>
-  <div id="readerViewport"><div id="readerContent"></div></div>
+  <div id="readerStage">
+    <aside id="readerCollection" aria-label="Collection sidebar" hidden>
+      <button type="button" id="readerCollectionToggle" aria-controls="readerCollectionTree" aria-expanded="true">
+        <svg aria-hidden="true"><use href="#col-chevron"/></svg><span>Collapse Collection</span>
+      </button>
+      <nav id="readerCollectionTree" aria-label="Collection files"></nav>
+    </aside>
+    <div id="readerViewport"><div id="readerContent"></div></div>
+  </div>
   <div id="readerFoot"></div>
 </dialog>

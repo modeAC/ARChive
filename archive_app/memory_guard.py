@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
 
 import psutil
 
@@ -45,10 +46,10 @@ def workload_limit(total):
     return config.memory_limit_mib * MIB
 
 
-def check_memory(process=None, *, include_children=False):
+def check_memory(process=None, *, include_children=False, reserve_extra=0, limit_margin=0):
     """Return the additional bytes available within both limits."""
     memory = psutil.virtual_memory()
-    reserve = min(memory.total // 4, 4096 * MIB)
+    reserve = min(memory.total // 4, 4096 * MIB) + reserve_extra
     if memory.available <= reserve:
         raise MemoryError(
             f"{memory.available // MIB} MiB available, {reserve // MIB} MiB reserved for the system."
@@ -61,10 +62,52 @@ def check_memory(process=None, *, include_children=False):
                 used += process_bytes(child)
             except psutil.NoSuchProcess:
                 continue
-    limit = workload_limit(memory.total)
+    limit = workload_limit(memory.total) - limit_margin
     if used >= limit:
         raise MemoryError(f"Workload uses {used // MIB} MiB, memory limit is {limit // MIB} MiB.")
     return min(memory.available - reserve, limit - used)
+
+
+def kill_worker(pid):
+    try:
+        worker = psutil.Process(pid)
+        children = worker.children(recursive=True)
+    except psutil.NoSuchProcess:
+        return
+    except (psutil.AccessDenied, PermissionError):
+        # Killing our own child can be allowed even when the sandbox hides its tree.
+        children = []
+    for process in reversed(children):
+        try:
+            process.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError):
+            pass
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _shed_archive_workers(process):
+    """Give Flask a chance to recover before applying the process-group kill."""
+    renderer = Path(__file__).resolve().parents[1] / "frontend/docx-editor/export-pages.mjs"
+    try:
+        children = process.children(recursive=True)
+    except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError):
+        return False
+    stopped = False
+    for child in children:
+        try:
+            args = child.cmdline()
+            if (
+                args[1:3] == ["-m", "archive_app.embedding_worker"]
+                or str(renderer) in args[1:]
+            ):
+                kill_worker(child.pid)
+                stopped = True
+        except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError):
+            continue
+    return stopped
 
 
 def run_guarded(command):
@@ -76,6 +119,13 @@ def run_guarded(command):
         while child.poll() is None:
             try:
                 check_memory(process, include_children=True)
+            except MemoryError:
+                if not _shed_archive_workers(process):
+                    raise
+                try:
+                    return child.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    check_memory(process, include_children=True)
             except psutil.NoSuchProcess:
                 return child.wait()
             try:
