@@ -80,7 +80,7 @@ class Embedder:
 
     @cached_property
     def device_type(self):
-        if self.settings.embedding_device == "cpu":
+        if self.settings.onnx_profile or self.settings.embedding_device == "cpu":
             return "cpu"
         import torch
 
@@ -89,6 +89,8 @@ class Embedder:
 
     @property
     def precision(self):
+        if self.settings.onnx_profile:
+            return "int8"
         if self.settings.embedding_precision != "auto":
             return self.settings.embedding_precision
         return "float16" if self.device_type in ("cuda", "mps") else "model"
@@ -97,6 +99,8 @@ class Embedder:
     def batch_size(self):
         if self.settings.embedding_batch_size is not None:
             return self.settings.embedding_batch_size
+        if self.settings.onnx_profile:
+            return 1
         return 8 if self.device_type == "mps" else 32
 
     @cached_property
@@ -158,11 +162,17 @@ class Embedder:
             self.device_type,
             # The pinned model revision fixes dtype when the policy is "model".
         ]
+        if self.settings.onnx_profile:
+            identity.extend([self.settings.onnx_profile.index_identity, self.batch_size])
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
     @cached_property
     def model(self):
         self._memory_headroom()
+        if self.settings.onnx_profile:
+            from archive_app.onnx_encoder import OnnxEncoder
+
+            return OnnxEncoder(self.settings.onnx_profile)
         import torch
         from sentence_transformers import SentenceTransformer
 
@@ -180,6 +190,8 @@ class Embedder:
     @cached_property
     def chunk_tokenizer(self):
         # Encoding changes the tokenizer's padding/truncation state during a query.
+        if self.settings.onnx_profile:
+            return self.model.chunk_tokenizer()
         return deepcopy(self.model.tokenizer)
 
     @cached_property

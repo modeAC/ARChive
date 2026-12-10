@@ -16,7 +16,7 @@ import psutil
 
 from archive_app.embedding import Embedder
 from archive_app.index_staging import StagedRows, process_staged
-from archive_app.memory_guard import MIB, check_memory, kill_worker
+from archive_app.memory_guard import MIB, check_memory, kill_worker, process_bytes
 from config import config
 
 QUERY_TIMEOUT = 45
@@ -27,14 +27,28 @@ class EmbeddingUnavailable(RuntimeError):
     """A vector operation can be retried after restarting or enabling embeddings."""
 
 
-def _check_worker_memory(server_pid):
+def _check_worker_memory(server_pid, worker_pid=None, settings=config):
     # Leave room for the web process and shed this worker before the global guard.
-    return check_memory(
+    headroom = check_memory(
         psutil.Process(server_pid),
         include_children=True,
         reserve_extra=256 * MIB,
         limit_margin=128 * MIB,
     )
+    if worker_pid is None:
+        return headroom
+    worker = psutil.Process(worker_pid)
+    used = process_bytes(worker)
+    for child in worker.children(recursive=True):
+        try:
+            used += process_bytes(child)
+        except psutil.NoSuchProcess:
+            pass
+    limit = settings.embedding_memory_mib * MIB
+    if used >= limit:
+        raise MemoryError(f"{settings.embedding_model} worker uses {used // MIB} MiB, "
+                          f"exceeding its {settings.embedding_memory_mib} MiB launch budget.")
+    return min(headroom, limit - used)
 
 
 def _command(fd):
@@ -47,7 +61,8 @@ def worker_main(fd):
         try:
             settings = channel.recv()
             server_pid = os.getppid()
-            processor = Embedder(settings, memory_check=lambda: _check_worker_memory(server_pid))
+            processor = Embedder(settings, memory_check=lambda: _check_worker_memory(
+                server_pid, os.getpid(), settings))
             processor.model  # Warm the real model in this process before accepting requests.
             channel.send(("ready", processor.cache_key))
         except EOFError:
@@ -211,7 +226,7 @@ class ManagedEmbedder:
                     elif self._request_deadline is not None and monotonic() >= self._request_deadline:
                         self._stop_locked("unavailable", "The embedding request timed out.")
                         return
-                    _check_worker_memory(os.getpid())
+                    _check_worker_memory(os.getpid(), process.pid, self.settings)
                 except (EOFError, OSError, psutil.Error, MemoryError, ValueError) as exc:
                     self._stop_locked("unavailable", str(exc) or "The embedding process stopped.")
                     return

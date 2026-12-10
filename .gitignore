@@ -220,6 +220,7 @@ __marimo__/
 
 # Local archive data and workstation metadata
 /ex_lancedb/
+/ex_lancedb.*/
 /*.history/
 /*.collection.sqlite3*
 .DS_Store

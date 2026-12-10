@@ -41,7 +41,7 @@ from archive_app.import_selection import import_entries, pick_paths, source_path
 from archive_app.importer import import_file
 from archive_app.memory_guard import check_memory
 from archive_app.retrieval import keyword_search, vector_search
-from config import config
+from config import config, profile_name
 
 ROOT = Path(__file__).resolve().parent
 FORMATS = {".pdf", ".docx", ".md", ".txt"}
@@ -259,7 +259,7 @@ def error(exc):
 @app.get("/")
 def home():
     session.setdefault("id", secrets.token_urlsafe(24))
-    return render_template("archive.html", settings=config)
+    return render_template("archive.html", settings=config, profile_name=profile_name)
 
 
 @app.get("/history/citations/<citation_id>")
@@ -272,7 +272,7 @@ def citation_permalink(citation_id):
             raise
         citation, status = None, 404
     session.setdefault("id", secrets.token_urlsafe(24))
-    return render_template("archive.html", settings=config, saved_citation=citation), status
+    return render_template("archive.html", settings=config, profile_name=profile_name, saved_citation=citation), status
 
 
 @app.get("/api/library")
@@ -596,6 +596,9 @@ def imports():
 
 if __name__ == "__main__":
     app.config["MANAGED_EMBEDDINGS"] = True
+    db()  # Check the selected library's vector space before starting the worker.
+    print(f"Embedding model: {config.embedding_model} | worker limit: {config.embedding_memory_mib} MiB"
+          f" | archive: {config.database_path}", flush=True)
     encoder = embedder()
     if isinstance(encoder, ManagedEmbedder):
         atexit.register(encoder.close)

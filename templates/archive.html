@@ -15,8 +15,8 @@
 <button data-view="search" aria-current="page">Search</button><button data-view="chat">Chat</button><button data-view="collection">Collection</button>
 </nav><div class="workspace-models">
   <span id="modelStatus" role="status">Checking chat model…</span>
-  <button type="button" id="embeddingToggle" aria-pressed="false" aria-describedby="embeddingStatus" disabled>Embeddings</button>
-  <span id="embeddingStatus" role="status">Checking</span>
+  <button type="button" id="embeddingToggle" aria-pressed="false" aria-describedby="embeddingStatus" disabled>Embeddings · {{ profile_name }}</button>
+  <span id="embeddingStatus" role="status" title="{{ settings.embedding_model }} · {{ settings.embedding_memory_mib }} MiB worker limit">Checking</span>
 </div></header>
 <main id="workspace" tabindex="-1">
 <aside class="catalogue" aria-label="Collection">

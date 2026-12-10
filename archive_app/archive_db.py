@@ -15,7 +15,8 @@ from archive_app.document_metadata import (
     language_code,
 )
 from archive_app.history.store import Store
-from config import config
+from archive_app.embedding_profiles import PROFILES
+from config import config, profile
 
 CHUNK_COLUMNS = ("path", "chunk_id", "text", "embedding_text", "metadata_json")
 
@@ -29,6 +30,9 @@ CHUNK_SCHEMA = pa.schema(
         ("metadata_json", pa.string()),
     ]
 )
+ENCODER_METADATA = b"archive.embedding"
+if profile != PROFILES["qwen"]:
+    CHUNK_SCHEMA = CHUNK_SCHEMA.with_metadata({ENCODER_METADATA: profile.index_identity.encode()})
 
 DOCUMENT_SCHEMA = pa.schema(
     [
@@ -43,6 +47,13 @@ DOCUMENT_SCHEMA = pa.schema(
 
 def _literal(value):
     return "'" + value.replace("'", "''") + "'"
+
+
+def _paths(table):
+    paths = set()
+    for batch in table.search().select(["path"]).limit(None).to_batches(batch_size=512):
+        paths.update(batch.column("path").to_pylist())
+    return paths
 
 
 def _evidence_refs(rows):
@@ -66,6 +77,8 @@ class VectorHandler:
         root = Path(self.db.uri)
         legacy, current = root / "docs.lance", root / "chunks.lance"
         if legacy.is_dir():
+            if profile != PROFILES["qwen"]:
+                raise ValueError("Legacy archives require the Qwen embedding profile.")
             if current.exists():
                 raise FileExistsError(f"Both {legacy} and {current} exist")
             try:
@@ -74,12 +87,18 @@ class VectorHandler:
                 if not current.is_dir():
                     raise
 
-        self.chunks = self.db.create_table("chunks", schema=CHUNK_SCHEMA, exist_ok=True)
+        if current.exists():
+            self.chunks = self.db.open_table("chunks")
+        else:
+            self.chunks = self.db.create_table("chunks", schema=CHUNK_SCHEMA, exist_ok=True)
+        schema = self.chunks.schema
+        identity = (schema.metadata or {}).get(ENCODER_METADATA, PROFILES["qwen"].index_identity.encode())
+        if identity != profile.index_identity.encode() or schema.field("vector").type != CHUNK_SCHEMA.field("vector").type:
+            raise ValueError(f"Archive {root} is incompatible with {profile.model}. "
+                             "Select its original launch profile or use a new archive base.")
         self.documents = self.db.create_table("documents", schema=DOCUMENT_SCHEMA, exist_ok=True)
 
-        indexed = set(
-            self.chunks.search().select(["path"]).limit(None).to_arrow()["path"].to_pylist()
-        )
+        indexed = _paths(self.chunks)
         self._stored_paths = {}
         self._aliases = {}
         # Prefer an existing absolute key when an older import also stored its relative alias.
@@ -96,9 +115,7 @@ class VectorHandler:
             else None
         )
 
-        catalog = set(
-            self.documents.search().select(["path"]).limit(None).to_arrow()["path"].to_pylist()
-        )
+        catalog = _paths(self.documents)
         self._refresh_documents(indexed - catalog)
 
     @staticmethod

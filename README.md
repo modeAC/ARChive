@@ -18,7 +18,7 @@ From the repository root, use Python 3.15, the version used for local developmen
 python3.15 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements-macos.txt
-python -m archive_app.memory_guard python web_app.py
+python -m archive_app.launch
 ```
 
 1. Open [the local archive](http://127.0.0.1:8765). Open **Collection → Import files**, choose a destination, then pick files or a folder, or enter a local path. A folder import preserves the selected directory and its supported descendants. Review the per-file results and retry failures from Collection.
@@ -40,14 +40,34 @@ Agent search starts a new lookup. **Continue in chat** carries the results into 
 
 ## Configuration and data
 
-Edit the documented fields of `RuntimeConfig` and restart the consuming process. Imports use a 256-token chunk budget with peer merging enabled. Re-import an existing file to apply these settings to its stored passages. The CLI and web app share the defaults. Set `ARCHIVE_DB` for a different LanceDB directory, `ARCHIVE_PORT` for the web port, or `MLX_BASE_URL` for the chat endpoint. The default database is `ex_lancedb/` in the repository root. Set `embedding_model` to select an encoder and `embedding_revision` to pin its Hub commit. Use a fresh index and re-embed when changing encoders or vector dimensions. [Configuration](config.py)
+Select the embedding model at launch. The first launch of a model downloads its pinned Hugging Face files. Each process warms one model when embeddings are enabled.
+
+```sh
+python -m archive_app.launch --embedding-model e5-small
+python -m archive_app.launch --help
+```
+
+| Launch model | Encoder | Dimensions | Default worker limit |
+|---|---|---:|---:|
+| `qwen` (default) | Qwen3-Embedding-0.6B, PyTorch | 1,024 | 3,072 MiB |
+| `bge-small` | BGE-small-en-v1.5, English, CPU INT8 | 384 | 768 MiB |
+| `e5-small` | Multilingual E5-small, CPU INT8 | 384 | 1,152 MiB |
+| `e5-large` | Multilingual E5-large, CPU INT8 | 1,024 | 2,048 MiB |
+
+In a managed CPU import of six public Markdown files on a 16 GiB Apple M2, E5-small took 4.8 seconds at a 989 MiB peak worker footprint, E5-large took 10.7 seconds at 1,434 MiB, BGE-small took 6.1 seconds at 413 MiB, and Qwen took 143.6 seconds at 685 MiB. In a separate 293-passage multilingual retrieval check, the models returned supporting evidence in the first five results for 10, 11, 6 and 9 of the 11 answerable questions, respectively. E5-large hit the system reserve on its first import and completed on retry with the same budget.
+
+Qwen opens the original archive at `ex_lancedb/`. Each replacement opens a separate on-disk sibling, such as `ex_lancedb.e5-small/`, with its own collection, history and embedding toggle. Import the files you want into that profile once. Switching back reopens its saved index. Only the active archive is opened. The OS manages reclaimable filesystem cache. Use `--archive /path/to/library` or `ARCHIVE_DB` to choose the common base name.
+
+The worker's limit includes document conversion. The supervisor checks its process tree during startup, indexing, search and idle time. Exceeding the sampled limit stops that worker and reports the reason in the Embeddings control. The system reserve and whole-application watchdog apply independently. To override a worker budget, pass e.g. `--embedding-model e5-large --embedding-memory-mib 1792`. The same settings are available through `ARCHIVE_EMBEDDING_MODEL` and `ARCHIVE_EMBEDDING_MEMORY_MIB`.
+
+Imports use a 256-token chunk budget with peer merging enabled. Set `ARCHIVE_PORT` for the web port or `MLX_BASE_URL` for the chat endpoint. [Configuration](config.py)
 
 ### Indexing settings
 
 | Environment variable | Default behavior | Override |
 |---|---|---|
-| `ARCHIVE_EMBEDDING_PRECISION` | `auto` uses FP16 on CUDA and MPS and the model's precision elsewhere | `model`, `float16`, `bfloat16`, or `float32` |
-| `ARCHIVE_EMBEDDING_BATCH_SIZE` | 8 passages on MPS, 32 elsewhere | Any positive integer |
+| `ARCHIVE_EMBEDDING_PRECISION` | Qwen uses FP16 on CUDA/MPS and model precision on CPU. ONNX profiles use their pinned INT8 weights | Qwen supports `model`, `float16`, `bfloat16`, or `float32` |
+| `ARCHIVE_EMBEDDING_BATCH_SIZE` | 1 for INT8, 8 for Qwen on MPS, 32 for other Qwen devices | Any positive integer |
 | `ARCHIVE_PDF_MODE` | `auto` selects native extraction for simple text PDFs | `standard` always uses full layout analysis and OCR |
 | `ARCHIVE_MEMORY_LIMIT_MIB` | The workload can use up to half of physical RAM | A positive limit in MiB |
 
