@@ -29,7 +29,7 @@ function mount(source: ArrayBuffer, filename: string, host: Host) {
   }
   const root = createRoot(document.getElementById("editor")!);
   root.render(<Editor/>);
-  document.addEventListener("keydown", event => {
+  const onKeyDown = (event: KeyboardEvent) => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -37,8 +37,13 @@ function mount(source: ArrayBuffer, filename: string, host: Host) {
     } else if (event.key === "Escape" && !document.querySelector('[role="dialog"],[role="menu"]')) {
       host.cancel();
     }
-  }, true);
+  };
+  document.addEventListener("keydown", onKeyDown, true);
   return {
+    dispose() {
+      document.removeEventListener("keydown", onKeyDown, true);
+      root.unmount();
+    },
     rename(name: string) { document.title = name; },
     bytes: () => ref.current?.save(),
     insertLink(href: string, text: string) {

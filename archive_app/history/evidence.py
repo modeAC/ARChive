@@ -16,11 +16,11 @@ def _existing_store(store):
     return store.connect()
 
 
-def passages(conn, extraction):
+def passages(conn, extraction, *, where="", values=(), limit=-1, descending=False):
     rows = conn.execute(
-        """SELECT ref, chunk_id, text, metadata_json FROM passages
-           WHERE job_id = ? ORDER BY position""",
-        (extraction,),
+        "SELECT ref, chunk_id, text, metadata_json FROM passages WHERE job_id = ? " + where
+        + (" ORDER BY position DESC LIMIT ?" if descending else " ORDER BY position LIMIT ?"),
+        (extraction, *values, limit),
     )
     result = []
     for row in rows:
@@ -41,7 +41,37 @@ def passages(conn, extraction):
     return result
 
 
-def _read_evidence(conn, ref):
+def passage_window(conn, extraction, *, limit, mode="anchor", anchor=None, generation=None):
+    from archive_app.history.passage_window import envelope
+
+    version = str(extraction)
+    if generation is not None and generation != version:
+        raise HistoryError(409, "stale_window", "The saved extraction changed. Reload this passage.")
+    if not limit or extraction is None:
+        return envelope([], False, False, version, "evidence_ref")
+    pivot = 0
+    if anchor is not None:
+        row = conn.execute("SELECT position FROM passages WHERE job_id=? AND ref=?", (extraction, anchor)).fetchone()
+        if row is None:
+            raise HistoryError(404, "not_found", "The saved passage was not found in this extraction.")
+        pivot = row[0]
+    before, after = pivot, pivot
+    if mode == "before":
+        upper = passages(conn, extraction, where="AND position < ?", values=(pivot,),
+                         limit=limit + 1, descending=True)
+        return envelope(list(reversed(upper[:limit])), len(upper) > limit, True, version, "evidence_ref")
+    if mode == "anchor":
+        count = conn.execute("SELECT count(*) FROM passages WHERE job_id=? AND position>=?",
+                             (extraction, pivot)).fetchone()[0]
+        after = max(0, pivot - max(limit // 2, limit - count))
+        before = after
+    else:
+        after += 1
+    rows = passages(conn, extraction, where="AND position >= ?", values=(after,), limit=limit + 1)
+    return envelope(rows[:limit], before > 0 or mode == "after", len(rows) > limit, version, "evidence_ref")
+
+
+def _read_evidence(conn, ref, window=None):
     row = conn.execute(
         """SELECT d.id AS document, d.kind, r.title, d.index_path AS path, d.head,
                   r.id AS revision, r.ordinal, j.id AS extraction, p.ref AS evidence_ref
@@ -52,12 +82,16 @@ def _read_evidence(conn, ref):
     ).fetchone()
     if row is None:
         raise HistoryError(404, "not_found", "The saved passage was not found.")
-    return {**row, "passages": passages(conn, row["extraction"])}
+    if window is None:
+        return {**row, "passages": passages(conn, row["extraction"])}
+    if window.get("anchor") is None:
+        window = {**window, "anchor": ref}
+    return {**row, **passage_window(conn, row["extraction"], **window)}
 
 
-def read_evidence(store, ref):
+def read_evidence(store, ref, window=None):
     with _existing_store(store) as conn:
-        return _read_evidence(conn, ref)
+        return _read_evidence(conn, ref, window)
 
 
 def pin(store, ref, start, end, quote, operation_id):
@@ -105,11 +139,11 @@ def _citation(conn, citation_id):
     return row
 
 
-def read_citation(store, citation_id):
+def read_citation(store, citation_id, window=None):
     with _existing_store(store) as conn:
         row = _citation(conn, citation_id)
         return {
-            **_read_evidence(conn, row["ref"]),
+            **_read_evidence(conn, row["ref"], window),
             "citation": row["id"],
             "start": row["start"],
             "end": row["end"],
@@ -171,6 +205,7 @@ def _matches(rows, citation):
                 segments.append(
                     dict(
                         evidence_ref=row["evidence_ref"],
+                        chunk_id=row["chunk_id"],
                         start=left,
                         end=right,
                         context=passage[max(0, left - CONTEXT) : right + CONTEXT],

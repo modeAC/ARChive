@@ -15,6 +15,7 @@ from time import monotonic
 import psutil
 
 from archive_app.embedding import Embedder
+from archive_app.index_staging import StagedRows, process_staged
 from archive_app.memory_guard import MIB, check_memory, kill_worker
 from config import config
 
@@ -61,6 +62,11 @@ def worker_main(fd):
             except EOFError:
                 return
             try:
+                if method == "stage_document":
+                    path, destination, uri, key, fingerprint, cache_path = args
+                    process_staged(processor, path, StagedRows(destination), uri, key, fingerprint, cache_path)
+                    channel.send(("result", None))
+                    continue
                 if method not in {"process_document", "process_documents", "process_query"}:
                     raise ValueError("Unknown embedding operation.")
                 response = ("result", getattr(processor, method)(*args, **kwargs))
@@ -265,6 +271,10 @@ class ManagedEmbedder:
             return value
         finally:
             self._calls.release()
+
+    def stage_document(self, path, stage, uri, key, fingerprint, *, cache_path=None):
+        self._call("stage_document", path, stage.path, uri, key, fingerprint, cache_path)
+        return stage
 
     def process_query(self, query):
         return self._call("process_query", query)

@@ -21,6 +21,14 @@ export async function openWordEditor(path, callbacks, revision) {
   };
   return {
     current, frame,
+    dispose() {
+      frame.onload = null;
+      try { editor?.dispose(); }
+      finally {
+        editor = original = exported = submitted = target = null;
+        frame.remove();
+      }
+    },
     committed(result) {
       original = submitted;
       if (generation === submittedGeneration) generation = 0;

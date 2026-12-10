@@ -232,6 +232,24 @@ def collection_blueprint(get_db, get_counts):
             folders.update(tuple(folder[:n]) for n in range(1, len(folder) + 1))
         return jsonify(items=items, folders=sorted(folders))
 
+    @bp.get("/item")
+    def one_item():
+        db = get_db()
+        path = request.args.get("path", "")
+        if not path or "\x00" in path:
+            raise HistoryError(400, "invalid_path", "Choose an indexed document.")
+        key = db.indexed_path(path)
+        doc = Store(db.db.uri).document(key)
+        count = db.chunks.count_rows("path = '" + key.replace("'", "''") + "'")
+        if not doc and not count:
+            raise HistoryError(404, "not_found", "The document is no longer in the Collection.")
+        item = _initial_item(key, count, doc)
+        with db.collection.connection() as conn:
+            row = conn.execute("SELECT * FROM items WHERE path=?", (key,)).fetchone() if conn else None
+            if row:
+                item.update(_metadata(row))
+        return jsonify(item)
+
     @bp.post("/items/<item_id>")
     def change(item_id):
         data = request.get_json()

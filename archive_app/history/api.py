@@ -10,8 +10,9 @@ from werkzeug.utils import secure_filename
 from archive_app.collection import visible_pages
 from archive_app.document_metadata import PROJECT_ROOT, is_page_key
 from archive_app.history import docx, markdown_files, file_writes, word_projections
-from archive_app.history.evidence import locate_latest, passages, pin, read_citation, read_evidence
+from archive_app.history.evidence import locate_latest, passage_window, passages, pin, read_citation, read_evidence
 from archive_app.history.indexing import retry_job
+from archive_app.history.passage_window import parameters
 from archive_app.history.store import HistoryError, Store
 
 
@@ -49,17 +50,17 @@ def _body(*required, optional=()):
     return data
 
 
-def _revision(store, document_id, revision_id):
+def _revision(store, document_id, revision_id, window=None):
     revision = dict(store.revision(document_id, revision_id))
     with store.connect() as connection:
         state = connection.execute(
             """SELECT d.kind,d.path,r.default_job,j.status,j.error
                FROM revisions r JOIN documents d ON d.id=r.document_id
-               JOIN jobs j ON j.revision_id=r.id WHERE r.id=? ORDER BY j.id DESC LIMIT 1""",
+               LEFT JOIN jobs j ON j.revision_id=r.id WHERE r.id=? ORDER BY j.id DESC LIMIT 1""",
             (revision_id,),
         ).fetchone()
         extraction = state["default_job"]
-        rows = passages(connection, extraction)
+        content = {"passages": passages(connection, extraction)} if window is None else passage_window(connection, extraction, **window)
     revision.update(
         kind=state["kind"],
         default_job=extraction,
@@ -68,7 +69,7 @@ def _revision(store, document_id, revision_id):
         extraction_status="complete" if extraction is not None else state["status"],
         error=state["error"],
         original_url=url_for("history.original", d=document_id, r=revision_id),
-        passages=rows,
+        **content,
     )
     if state["kind"] == "page" or Path(state["path"]).suffix.lower() == ".md":
         if revision["size"] <= markdown_files.LIMIT:
@@ -123,14 +124,16 @@ def history_blueprint(get_db, get_processor, wake, publish_lock, formats):
         if document:
             file = Path(document["path"])
             caps = (
-                docx.capabilities(file, document["index_path"] in db.collection.hidden())
+                docx.capabilities(file, document["index_path"] in db.collection.hidden(),
+                                  lightweight=request.args.get("view") == "reader")
                 if file.suffix.lower() == ".docx"
                 else {}
             )
             return jsonify(state="tracked", **document, **caps)
         key, file = indexed_file(path)
         caps = (
-            docx.capabilities(file, key in db.collection.hidden())
+            docx.capabilities(file, key in db.collection.hidden(),
+                                  lightweight=request.args.get("view") == "reader")
             if file and file.suffix.lower() == ".docx"
             else {}
         )
@@ -244,7 +247,7 @@ def history_blueprint(get_db, get_processor, wake, publish_lock, formats):
 
     @bp.get("/documents/<d>/revisions/<r>")
     def revision(d, r):
-        return jsonify(_revision(store(), d, r))
+        return jsonify(_revision(store(), d, r, parameters()))
 
     @bp.get("/documents/<d>/revisions/<r>/original")
     def original(d, r):
@@ -311,7 +314,7 @@ def history_blueprint(get_db, get_processor, wake, publish_lock, formats):
 
     @bp.get("/evidence/<ref>")
     def evidence(ref):
-        return jsonify(read_evidence(store(), ref))
+        return jsonify(read_evidence(store(), ref, parameters()))
 
     @bp.post("/citations")
     def citation_create():
@@ -332,7 +335,7 @@ def history_blueprint(get_db, get_processor, wake, publish_lock, formats):
 
     @bp.get("/citations/<c>")
     def citation(c):
-        return jsonify(read_citation(store(), c))
+        return jsonify(read_citation(store(), c, parameters()))
 
     @bp.get("/citations/<c>/latest")
     def latest(c):

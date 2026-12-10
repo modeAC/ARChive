@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from difflib import SequenceMatcher
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -32,6 +33,7 @@ _RENDER_LIMIT = 768 * MIB
 _RENDER_SECONDS = 75
 _STORIES = re.compile(r"word/(?:document|header\d+|footer\d+|endnotes|footnotes)\.xml")
 _RENDER_LOCK = Lock()
+_render_check = ContextVar("render_check", default=None)
 _MATH = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 _MATH_LABELS = {_MATH + tag: label for tag, label in {
     "f": "fraction", "sSup": "superscript", "sSub": "subscript", "sSubSup": "subscript and superscript",
@@ -207,6 +209,15 @@ def revision_diff(store, before, after, after_path=None):
     return _remember(store, after["digest"], kind, result) if adjacent else result
 
 
+@contextmanager
+def render_admission(check):
+    token = _render_check.set(check)
+    try:
+        yield
+    finally:
+        _render_check.reset(token)
+
+
 def render_pages(path):
     node = os.environ.get("ARCHIVE_NODE_EXECUTABLE") or shutil.which("node")
     if not node or not shutil.which(node) or not (
@@ -216,6 +227,9 @@ def render_pages(path):
             "Install the Word editor dependencies to use page-aware indexing."
         )
     with _RENDER_LOCK, TemporaryFile() as output, TemporaryFile() as errors:
+        check = _render_check.get()
+        if check is not None:
+            check()
         try:
             _renderer_headroom(320 * MIB, 320 * MIB)
         except MemoryError as exc:
@@ -230,6 +244,8 @@ def render_pages(path):
             deadline = time.monotonic() + _RENDER_SECONDS
             try:
                 while child.poll() is None:
+                    if check is not None:
+                        check()
                     if time.monotonic() >= deadline:
                         raise ProjectionUnavailable("Word page layout exceeded its time limit.")
                     if output.tell() > _OUTPUT_LIMIT:

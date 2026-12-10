@@ -32,9 +32,10 @@ from archive_app.document_metadata import display_filename, is_page_key
 from archive_app.embedding import Embedder
 from archive_app.embedding_worker import EmbeddingUnavailable, ManagedEmbedder
 from archive_app.history.api import history_blueprint
+from archive_app.history.passage_window import parameters
 from archive_app.history.docx_api import docx_blueprint
 from archive_app.history.evidence import read_citation
-from archive_app.history.indexing import drain_jobs
+from archive_app.history.indexing import drain_jobs, heavy_work
 from archive_app.history.store import HistoryError, Store
 from archive_app.import_selection import import_entries, pick_paths, source_paths
 from archive_app.importer import import_file
@@ -322,7 +323,16 @@ def document_catalog():
 @app.get("/api/document")
 def document():
     path = request.args["path"]
-    rows = document_rows(path)
+    if "original" in request.args or (window := parameters()) is not None:
+        index = db()
+        key = index.indexed_path(path)
+        tracked = Store(index.db.uri).document(key)
+        if not tracked and not index.read_document(key):
+            abort(404, "Document is no longer in the index.")
+        path = key
+        result = index.passage_window(key, **window) if "original" not in request.args else {}
+    else:
+        result = {"rows": document_rows(path)}
     if is_page_key(path):
         page = Store(db().db.uri).document(path)
         if "original" in request.args:
@@ -333,7 +343,7 @@ def document():
                     "history.original", d=page["id"], r=page["indexed_revision"] or page["head"]
                 )
             )
-        return jsonify(rows=rows, original=bool(page))
+        return jsonify(**result, original=bool(page))
     original = ROOT / path
     available = original.is_file() and original.suffix.lower() in FORMATS
     if "original" in request.args:
@@ -346,7 +356,7 @@ def document():
             if original.suffix.lower() == ".pdf"
             else "application/octet-stream",
         )
-    return jsonify(rows=rows, original=available)
+    return jsonify(**result, original=available)
 
 
 @app.route("/api/conversation", methods=["GET", "POST"])
@@ -501,7 +511,7 @@ def import_documents(paths, destination=None, retry=None):
                     validate_folder(folder)
                 check_memory()
                 index = db()
-                result.update(import_file(file, index, embedder(), publish_lock=model_lock))
+                result.update(import_file(file, index, embedder(), publish_lock=model_lock, admission=heavy_work))
                 if result.get("index_status") in {"pending", "running"}:
                     wake_history()
                 if folder is not None:

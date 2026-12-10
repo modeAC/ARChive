@@ -15,7 +15,7 @@ from uuid import uuid4
 from archive_app.memory_guard import check_memory
 
 BLOCK = 1024 * 1024
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 FILE_LOCK = RLock()
 _INITIALIZE = Lock()
 
@@ -112,6 +112,8 @@ def _append(
     restored_from=None,
     source_stat=None,
     title=None,
+    index_intent="rebuild",
+    skip_unchanged_index=False,
 ):
     prior = conn.execute(
         "SELECT r.* FROM documents d JOIN revisions r ON d.head=r.id WHERE d.id=?", (doc,)
@@ -154,10 +156,19 @@ def _append(
         )
         conn.execute("UPDATE documents SET head=?,title=? WHERE id=?", (head, title, doc))
     job = conn.execute(
-        "SELECT processor FROM jobs WHERE revision_id=? ORDER BY id DESC LIMIT 1", (head,)
+        "SELECT id,processor,intent,status FROM jobs WHERE revision_id=? ORDER BY id DESC LIMIT 1",
+        (head,),
     ).fetchone()
-    if processor is None or not job or job["processor"] != processor:
-        conn.execute("INSERT INTO jobs(revision_id,processor) VALUES(?,?)", (head, processor))
+    promote = job and job["intent"] == "reuse_only" and index_intent == "rebuild" and origin == "import"
+    if promote and job["status"] != "complete":
+        conn.execute("UPDATE jobs SET intent='rebuild',status='pending',error=NULL WHERE id=?",
+                     (job["id"],))
+    elif not job or (
+        index_intent == "rebuild" and (processor is None or job["processor"] != processor)
+        and not (unchanged and skip_unchanged_index)
+    ):
+        conn.execute("INSERT INTO jobs(revision_id,processor,intent) VALUES(?,?,?)",
+                     (head, processor, index_intent))
     result = dict(conn.execute(DOCUMENT + " WHERE d.id=?", (doc,)).fetchone())
     result["unchanged"] = unchanged
     return result
@@ -180,7 +191,7 @@ class Store:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version in (0, 1, 2, 3):
+            if version in (0, 1, 2, 3, 4):
                 with _INITIALIZE:
                     # WAL permits simultaneous original downloads and capture/index writes.
                     conn.execute("PRAGMA journal_mode=WAL")
@@ -221,8 +232,11 @@ class Store:
                             digest TEXT NOT NULL REFERENCES blobs(digest),
                             kind TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY (digest, kind))"""
                         )
-                        conn.execute("PRAGMA user_version=4")
-                        version = 4
+                    if version < 5:
+                        if "intent" not in {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}:
+                            conn.execute("ALTER TABLE jobs ADD COLUMN intent TEXT NOT NULL DEFAULT 'rebuild'")
+                        conn.execute("PRAGMA user_version=5")
+                        version = 5
                     conn.commit()
             if version != SCHEMA_VERSION:
                 raise HistoryError(
@@ -536,7 +550,8 @@ class Store:
         )
 
     def capture_source(
-        self, path, processor, operation_id=None, *, index_path=None, qualify=None, limit=None
+        self, path, processor, operation_id=None, *, index_path=None, qualify=None, limit=None,
+        index_intent="rebuild"
     ):
         path = Path(path).resolve()
         payload = ["track", str(path)]
@@ -564,7 +579,7 @@ class Store:
                 ) from exc
             stage.seek(0)
             if qualify:
-                qualify(stage.read())
+                qualify(stage)
                 stage.seek(0)
             with self._write(create=True) as conn:
 
@@ -592,6 +607,7 @@ class Store:
                         stream=stage,
                         size=initial.st_size,
                         source_stat=initial,
+                        index_intent=index_intent,
                     )
 
                 if operation_id is None:

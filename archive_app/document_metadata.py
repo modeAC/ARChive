@@ -92,7 +92,7 @@ def file_language(path):
     return None
 
 
-def document_record(key, chunks):
+def document_record(key, chunks, *, language=None):
     snapshot = None
     if chunks:
         snapshot = chunk_metadata(chunks[0]["metadata_json"]).get("_snapshot")
@@ -108,12 +108,13 @@ def document_record(key, chunks):
         except OSError:
             path = None
 
-    lang = None
-    for chunk in chunks:
-        tag = chunk_metadata(chunk["metadata_json"]).get("language")
-        lang = language_code(tag)
-        if lang:
-            break
+    lang = language
+    if lang is None:
+        for chunk in chunks:
+            tag = chunk_metadata(chunk["metadata_json"]).get("language")
+            lang = language_code(tag)
+            if lang:
+                break
     if not lang and path is not None:
         lang = file_language(path)
 

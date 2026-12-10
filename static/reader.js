@@ -80,8 +80,12 @@
       dialog.showModal();
     }
     clearTimeout(poll);
-    if (s?.word && s !== next) {
-      if (next.back === s) s.word.frame.hidden = true; else s.word.frame.remove();
+    const reachable = new Set();
+    for (let state = next; state; state = state.back) reachable.add(state);
+    for (let state = s; state; state = state.back) {
+      if (!state.word || state === next) continue;
+      if (reachable.has(state)) state.word.frame.hidden = true;
+      else state.word.dispose();
     }
     s = next;
     viewport.scrollTop = 0;
@@ -90,13 +94,14 @@
   }
   function closeNow() {
     clearTimeout(poll);
-    viewport.querySelectorAll(".rd-word-frame").forEach(f => f.remove());
+    for (let state = s; state; state = state.back) state.word?.dispose();
     body.replaceChildren();
     wordActions.replaceChildren();
     collectionTree.replaceChildren();
     mobileCollectionOpen = false;
     s = null;
     dialog.close();
+    if (editorTab) window.close();
     if (opener?.isConnected) focus(opener);
     else if (!window.archiveCollection?.focusItem(openerPath)) focus(byId("workspace"));
   }
@@ -133,6 +138,38 @@
       s.operations[kind] = {signature, id: crypto.randomUUID()};
     return s.operations[kind].id;
   }
+  function getWindow(url, params = {}) {
+    const query = new URLSearchParams({view: "window", ...params});
+    return api(url + (url.includes("?") ? "&" : "?") + query);
+  }
+  function windowedRevision(record, url, window = record) {
+    return {...record, passages: window.rows, passageWindow: window, passageURL: url};
+  }
+  async function pagePassages(direction) {
+    const state = s, live = liveReading(), request = ++state.request;
+    const window = live ? state.live : state.rev.passageWindow;
+    const url = live ? liveURL(state.path) : state.rev.passageURL;
+    try {
+      let result;
+      try {
+        result = await getWindow(url, {
+          [direction === "next" ? "after" : "before"]: window[direction],
+          generation: window.generation
+        });
+      } catch (err) {
+        if (!live || err.code !== "stale_window") throw err;
+        result = await getWindow(url, {anchor: window[direction]});
+      }
+      if (s !== state || state.request !== request) return;
+      if (live) state.live = result;
+      else state.rev = windowedRevision(state.rev, url, result);
+      draw();
+      const list = byId("passages");
+      list.tabIndex = -1;
+      list.scrollIntoView({block: "start"});
+      focus(list);
+    } catch (err) { if (s === state && state.request === request) announce(err.message); }
+  }
   async function load(options, trigger, back) {
     const state = session(options);
     state.back = back;
@@ -142,18 +179,19 @@
     const refs = Object.values(opts.evidence_refs || {}).filter(Boolean);
     const ref = opts.evidence_ref || refs[0];
     try {
-      const frozen = opts.citation ? await api(citeAPI(opts.citation)) :
-        ref ? await api(H + "/evidence/" + enc(ref)) : null;
+      const frozenURL = opts.citation ? citeAPI(opts.citation) : ref ? H + "/evidence/" + enc(ref) : null;
+      const frozen = frozenURL ? await getWindow(frozenURL) : null;
       if (s !== state) return;
       state.path = frozen?.path || opts.path;
       state.frozen = frozen;
+      state.frozenURL = frozenURL;
       state.citation = opts.citation ? frozen : null;
       state.refs = frozen ? [frozen.evidence_ref, ...refs] : [];
       const item = opts.folder ? opts : window.archiveCollection?.find(state.path);
       const [ctx, live, collection] = await Promise.allSettled([
-        api(H + "/context?" + new URLSearchParams({path: state.path})),
-        api(liveURL(state.path)),
-        item || api("/api/collection").then(data => data.items.find(i => i.path === state.path))
+        api(H + "/context?" + new URLSearchParams({path: state.path, view: "reader"})),
+        api(liveURL(state.path) + "&view=meta"),
+        item || api("/api/collection/item?" + new URLSearchParams({path: state.path}))
       ]);
       if (s !== state) return;
       if (ctx.status === "rejected" && !frozen && live.status === "rejected") throw ctx.reason;
@@ -170,18 +208,33 @@
       const c = state.context;
       // Positional hits from an old index are live observations, even on a now-tracked file.
       state.legacy = !frozen && c.kind !== "page" && !!opts.chunks?.filter(Boolean).length;
+      if (opts.edit && editable()) {
+        try {
+          await openWorkingCopy();
+          if (s !== state) return;
+          draw();
+          focus(byId("rdTitle"));
+          return;
+        } catch (err) {
+          if (s !== state) return;
+          state.message = err.message;
+          if (err.code === "docx_read_only") c.can_edit_docx = false;
+        }
+      }
       if (c.state === "tracked") {
         const revisionId = frozen?.revision || c.head;
+        const url = revURL(c.id, revisionId);
         const [revs, r] = await Promise.all([
-          api(docURL(c.id) + "/revisions"), api(revURL(c.id, revisionId))
+          api(docURL(c.id) + "/revisions"), frozen || state.legacy ? api(url + "?view=meta") : getWindow(url)
         ]);
         if (s !== state) return;
         state.revisions = revs;
-        state.rev = frozen ? {...r, passages: frozen.passages} : r;
+        state.rev = windowedRevision(r, frozenURL || url, frozen || r);
 
       } else if (!state.live) throw state.liveError || new Error("Document unavailable.");
-      if (opts.edit && editable()) {
-        await openWorkingCopy();
+      if (!state.rev || state.legacy || (!frozen && !state.rev.extraction && c.kind === "source")) {
+        const anchor = opts.chunks?.find(Boolean);
+        state.live = await getWindow(liveURL(state.path), anchor ? {anchor} : {});
         if (s !== state) return;
       }
       if (!state.draft) state.view = opts.citation ? "revision" : "read";
@@ -352,7 +405,7 @@
   }
   const origin = r => ({create: "Created", save: "Edited", restore: "Restored", import: r.ordinal === 1 ? "First capture" : "Reimport"})[r.origin] || r.origin;
   const ord = id => s.revisions.find(r => r.id === id)?.ordinal || "…";
-  const liveReading = () => s.view === "read" && (!s.rev || s.legacy);
+  const liveReading = () => s.view === "read" && (!s.rev || s.legacy || (!s.frozen && !s.rev.extraction && s.context.kind === "source"));
   function readHeading() {
     if (liveReading()) return "Indexed passages";
     if (s.citation && s.rev.id === s.citation.revision) return "Saved citation";
@@ -426,6 +479,9 @@
     if (index === "failed" || r.extraction_status === "failed") {
       box.append(el("p", "Revision saved. Search update failed."), r.error ? el("small", r.error) : "",
         button("Retry indexing", () => retryIndex(r.id)));
+    } else if (index === "deferred") {
+      box.append(el("p", "Search uses the existing index."),
+        button("Index this revision", () => retryIndex(r.id)));
     } else if (["pending", "running"].includes(index) || !r.extraction) {
       if (index === "pending" && r.error) {
         box.append(el("p", "Revision saved. Search update is waiting."), el("small", r.error));
@@ -434,6 +490,14 @@
     if (r.id === c.head && c.indexed_revision && c.indexed_revision !== c.head)
       box.append(el("small", "Search currently uses revision " + ord(c.indexed_revision) + "."));
     return box.childElementCount ? box : null;
+  }
+  function wordTabLink() {
+    const url = new URL("/", location.origin);
+    url.searchParams.set("editWord", s.path);
+    const tab = link("Edit in a new tab", url.pathname + url.search);
+    tab.target = "_blank";
+    tab.rel = "noopener";
+    return tab;
   }
   function renderRead() {
     const live = liveReading(), source = s.context.kind !== "page";
@@ -457,6 +521,8 @@
         button("Start history", track));
       if (editable()) info.append(button(editLabel(), () => edit(), "primary"));
     } else info.append(el("p", s.contextError?.message || "The source file must be available to start history."));
+    if (isWord() && editable() && !s.frozen && (!s.rev || s.rev.id === s.context.head))
+      info.append(wordTabLink());
     if (s.context.edit_reason) info.append(el("p", s.context.edit_reason, "rd-meta"));
     if (source) info.append(button("Create note", () => create({folder: s.folder, title: (s.context.title || s.opts.title || "") + " note"}, opener, s)));
     const side = group("rd-details", info, searchState(), organization());
@@ -471,6 +537,8 @@
     const list = el("div", null, "rd-passages"); list.id = "passages";
     if (!rows.length) list.append(el("p", !liveReading() && !s.rev?.extraction ?
       "Saved text will appear when extraction finishes." : "No passages in this document.", "rd-meta"));
+    const window = liveReading() ? s.live : s.rev?.passageWindow;
+    if (window?.previous) list.append(button("Previous passages", () => pagePassages("previous")));
     for (const row of rows) {
       const selected = row.evidence_ref ? s.refs.includes(row.evidence_ref) :
         s.opts.chunks?.includes(row.chunk_id);
@@ -496,6 +564,7 @@
       }
       list.append(wrap);
     }
+    if (window?.next) list.append(button("Next passages", () => pagePassages("next")));
     return list;
   }
   function scrollMatch() {
@@ -594,19 +663,24 @@
   async function refreshIndex(revisionId) {
     const state = s, request = s.request;
     const [c, r] = await Promise.all([
-      api(H + "/context?" + new URLSearchParams({path: state.path})),
-      api(revURL(state.context.id, revisionId))
+      api(H + "/context?" + new URLSearchParams({path: state.path, view: "reader"})),
+      api(revURL(state.context.id, revisionId) + "?view=meta")
     ]);
     if (s !== state || request !== s.request || s.rev?.id !== revisionId || s.panel || s.busy || s.draft) return;
     const changed = c.head !== s.context.head || c.index_status !== s.context.index_status ||
       c.indexed_revision !== s.context.indexed_revision || r.index_status !== s.rev.index_status ||
       r.extraction_status !== s.rev.extraction_status;
     if (changed) {
-      const revs = await api(docURL(state.context.id) + "/revisions");
+      const url = revURL(c.id, r.id);
+      const [revs, passagePage] = await Promise.all([
+        api(docURL(c.id) + "/revisions"),
+        s.frozen?.revision === r.id || s.legacy ? null : getWindow(url)
+      ]);
       if (s !== state || request !== s.request || s.panel || s.busy || s.draft) return;
       if (!window.getSelection().isCollapsed) { watchIndex(); return; }
       s.revisions = revs; s.context = c;
-      s.rev = s.frozen?.revision === r.id ? {...r, passages: s.frozen.passages} : r;
+      s.rev = s.frozen?.revision === r.id ? {...s.rev, ...r, passages: s.rev.passages} :
+        windowedRevision(r, url, passagePage || r);
       draw();
     } else watchIndex();
   }
@@ -653,9 +727,10 @@
     if (s.view === "history") s.scrolls.history = viewport.scrollTop;
     announce("Loading revision " + ord(id) + "…");
     try {
-      let r = await api(revURL(s.context.id, id));
+      const url = revURL(s.context.id, id);
+      let r = await getWindow(url);
       if (s !== state || n !== s.request) return;
-      if (id === s.frozen?.revision) r = {...r, passages: s.frozen.passages};
+      r = id === s.frozen?.revision ? windowedRevision(r, s.frozenURL, s.frozen) : windowedRevision(r, url);
       s.rev = r; s.view = "revision"; s.legacy = false; s.segments = null;
       s.refs = id === s.frozen?.revision ? [s.frozen.evidence_ref, ...Object.values(s.opts.evidence_refs || {})] : [];
       s.latest = null; s.message = ""; s.scrolls.revision = 0;
@@ -788,12 +863,11 @@
       const result = await api(citeAPI(s.citation.citation) + "/latest");
       const [revs, head] = await Promise.all([
         api(docURL(state.context.id) + "/revisions"),
-        api(revURL(state.context.id, result.head))
+        api(revURL(state.context.id, result.head) + "?view=meta")
       ]);
       if (s !== state || n !== s.request) return;
       s.revisions = revs; s.context.head = result.head;
-      s.latest = {...result, extraction: head.index_status || head.extraction_status,
-        locations: new Map(head.passages.map(p => [p.evidence_ref, p.chunk_id]))}; s.message = "";
+      s.latest = {...result, extraction: head.index_status || head.extraction_status}; s.message = "";
       draw(); focus(byId("rdLatest"));
     } catch (err) { if (s === state && n === s.request) announce(err.message); }
   }
@@ -814,7 +888,7 @@
       result.append(l.extraction === "failed" ? button("Retry indexing", () => retryIndex(l.head)) : button("Check again", findLatest));
     } else for (const [i, segments] of l.matches.entries()) {
       result.append(el("p", segments.map(seg => seg.context).join(" … ")),
-        el("small", segments.map(seg => [l.locations.get(seg.evidence_ref), locationLabel(seg.location)].filter(Boolean).join(" · ")).join(" → ")),
+        el("small", segments.map(seg => [seg.chunk_id, locationLabel(seg.location)].filter(Boolean).join(" · ")).join(" → ")),
         button(l.status === "unique" ? "Open match" : "Open match " + (i + 1), () => openMatch(segments)));
     }
     box.append(result);
@@ -822,10 +896,11 @@
   async function openMatch(segments) {
     const state = s, n = ++s.request; announce("Opening matched passage…");
     try {
-      const evidence = await api(H + "/evidence/" + enc(segments[0].evidence_ref));
-      const rev = await api(revURL(state.context.id, evidence.revision));
+      const url = H + "/evidence/" + enc(segments[0].evidence_ref);
+      const evidence = await getWindow(url);
+      const rev = await api(revURL(state.context.id, evidence.revision) + "?view=meta");
       if (s !== state || n !== s.request) return;
-      s.rev = {...rev, passages: evidence.passages}; s.segments = segments;
+      s.rev = windowedRevision(rev, url, evidence); s.segments = segments;
       s.refs = segments.map(seg => seg.evidence_ref); s.latest = null; s.message = "";
       draw(); scrollMatch();
     } catch (err) { if (s === state && n === s.request) announce(err.message); }
@@ -847,7 +922,7 @@
         save: copy => { if (s === state && !s.busy && !s.panel) saveWord(copy); },
         cancel: () => { if (s === state) closeReader(); }
       }, revision?.id);
-      if (s !== state) return;
+      if (s !== state) { word.dispose(); return; }
       state.word = word;
       current = word.current;
     } else current = await api(H + "/markdown/open", {path: state.path, revision: revision?.id});
@@ -1188,6 +1263,9 @@
     }
   });
   window.archiveReader = {open, create, markdown};
+  const editorTab = document.referrer && new URL(document.referrer).origin === location.origin
+    ? new URLSearchParams(location.search).get("editWord") : null;
   const bookmarked = citationId(location.href);
-  if (bookmarked) open({citation: bookmarked});
+  if (editorTab) open({path: editorTab, edit: true});
+  else if (bookmarked) open({citation: bookmarked});
 })();

@@ -142,6 +142,7 @@ def _publish(store, conn, row):
         size=len(data),
         title=info["title"],
         restored_from=info.get("restored_from"),
+        skip_unchanged_index=target.suffix.lower() == ".docx" and info["origin"] == "save",
         source_stat=target.stat() if published else stage.stat(),
     )
     if "key" in info:

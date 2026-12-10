@@ -27,6 +27,7 @@ class RuntimeConfig:
 
     embedding_model: str = FROZEN_INDEX_ENCODER
     embedding_revision: str | None = None
+    embedding_device: str = "auto"
     embedding_precision: str = "auto"
     embedding_batch_size: int | None = None
     pdf_mode: str = "auto"
@@ -63,6 +64,8 @@ class RuntimeConfig:
     language_min_probability: float = 0.8
 
     def __post_init__(self):
+        if self.embedding_device not in {"auto", "cpu"}:
+            raise ValueError("embedding_device must be auto or cpu")
         if self.embedding_precision not in {"auto", "model", "float16", "bfloat16", "float32"}:
             raise ValueError(
                 "embedding_precision must be auto, model, float16, bfloat16 or float32"
@@ -82,6 +85,7 @@ class RuntimeConfig:
 
 
 config = RuntimeConfig(
+    embedding_device=os.getenv("ARCHIVE_EMBEDDING_DEVICE", RuntimeConfig.embedding_device),
     embedding_precision=os.getenv("ARCHIVE_EMBEDDING_PRECISION", RuntimeConfig.embedding_precision),
     embedding_batch_size=int(os.environ["ARCHIVE_EMBEDDING_BATCH_SIZE"])
     if "ARCHIVE_EMBEDDING_BATCH_SIZE" in os.environ

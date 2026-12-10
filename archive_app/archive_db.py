@@ -120,6 +120,88 @@ class VectorHandler:
             .to_arrow()
         )
 
+    def passage_window(self, key, *, limit, mode="anchor", anchor=None, generation=None):
+        from bisect import insort
+
+        from archive_app.history.passage_window import envelope
+        from archive_app.history.store import HistoryError
+
+        if not limit:
+            return envelope([], False, False, None, "chunk_id")
+        table = self.db.open_table("chunks")
+        version = str(table.version)
+        table.checkout(int(version))
+        if generation is not None and generation != version:
+            raise HistoryError(409, "stale_window", "The search index changed. Reload this passage.")
+        try:
+            pivot = int(anchor.removeprefix("c")) if anchor is not None else 0
+        except ValueError:
+            raise HistoryError(400, "invalid_window", "Expected a numeric passage ID.") from None
+        where = f"path = {_literal(key)}"
+        lower, upper = [], []
+        for batch in table.search().where(where).select(["chunk_id"]).limit(None).to_batches(batch_size=512):
+            for chunk_id in batch.column(0).to_pylist():
+                row = (int(chunk_id.removeprefix("c")), chunk_id)
+                if row[0] < pivot or row[0] == pivot and mode == "after":
+                    insort(lower, row)
+                    if len(lower) > limit + 1:
+                        lower.pop(0)
+                if row[0] > pivot or row[0] == pivot and mode != "after":
+                    insort(upper, row)
+                    if len(upper) > limit + 1:
+                        upper.pop()
+        if mode == "before":
+            selected = lower[-limit:]
+            previous, following = len(lower) > limit, bool(upper)
+        elif mode == "after":
+            selected = upper[:limit]
+            previous, following = bool(lower), len(upper) > limit
+        else:
+            left = min(len(lower), max(limit // 2, limit - len(upper)))
+            selected = lower[len(lower) - left:] + upper[:limit - left]
+            previous, following = len(lower) > left, len(upper) > limit - left
+        ids = [chunk for _, chunk in selected]
+        if not ids:
+            return envelope([], False, False, version, "chunk_id")
+        found = table.search().where(where + " AND chunk_id IN (" +
+                                     ", ".join(map(_literal, ids)) + ")").select(
+            ["chunk_id", "text"]
+        ).limit(len(ids)).to_list()
+        by_id = {row["chunk_id"]: row for row in found}
+        return envelope([by_id[chunk] for chunk in ids], previous, following, version, "chunk_id")
+
+    def inspect_import(self, key, digest, processor):
+        """Check a receipt using metadata and fetch only the catalog sample."""
+        from bisect import insort
+
+        table = self.db.open_table("chunks")
+        table.checkout(table.version)
+        where = f"path = {_literal(key)}"
+        count = table.count_rows(where)
+        if not count:
+            return 0, None
+        receipt = {"count": count, "sha256": digest, "processor": processor}
+        sample, lang = [], None
+        query = table.search().where(where).select(["chunk_id", "metadata_json"]).limit(None)
+        for batch in query.to_batches(batch_size=128):
+            for row in batch.to_pylist():
+                meta = chunk_metadata(row["metadata_json"])
+                if meta.get("_import") != receipt:
+                    return 0, None
+                chunk = row["chunk_id"]
+                rank = (len(chunk), chunk)
+                insort(sample, rank)
+                if len(sample) > config.language_sample_chunks:
+                    sample.pop()
+                candidate = language_code(meta.get("language"))
+                if candidate and (lang is None or rank < lang[0]):
+                    lang = rank, candidate
+        ids = [chunk for _, chunk in sample]
+        found = table.search().where(where + " AND chunk_id IN (" + ", ".join(map(_literal, ids)) + ")")
+        found = found.select(["chunk_id", "text", "metadata_json"]).limit(len(ids)).to_list()
+        by_id = {row["chunk_id"]: row for row in found}
+        return count, document_record(key, [by_id[chunk] for chunk in ids], language=lang[1] if lang else None)
+
     def catalog_chunks(self, key):
         rows = self.document_chunks(key, ["chunk_id", "text", "metadata_json"]).to_pylist()
         return sorted(rows, key=lambda c: (len(c["chunk_id"]), c["chunk_id"]))
@@ -144,6 +226,9 @@ class VectorHandler:
     def sync_document(self, key, chunks):
         # A touched source or an interrupted catalog write can leave metadata behind.
         record = document_record(key, chunks)
+        self.sync_document_record(key, record)
+
+    def sync_document_record(self, key, record):
         if record != self.read_document(key):
             self._store_documents([record])
 
@@ -285,6 +370,50 @@ class VectorHandler:
 
         self._stored_paths.update(paths)
         self._refresh_documents({row["path"] for row in rows})
+
+    def replace_document_batches(self, key, chunks):
+        """Publish a complete document in one Lance transaction."""
+        from itertools import islice
+
+        from archive_app.index_staging import BATCH
+
+        source = iter(chunks)
+        sample = []
+        language = None
+
+        def batches():
+            nonlocal language
+            while block := list(islice(source, BATCH)):
+                for row in block:
+                    if row["path"] != key:
+                        raise ValueError("Expected chunks from a single document.")
+                    if len(sample) < config.language_sample_chunks:
+                        sample.append({k: row[k] for k in ("text", "metadata_json")})
+                    if language is None:
+                        language = language_code(chunk_metadata(row["metadata_json"]).get("language"))
+                yield pa.RecordBatch.from_pylist(block, schema=CHUNK_SCHEMA)
+
+        stream = iter(batches())
+        first = next(stream, None)
+        if first is None:
+            self.chunks.delete(f"path = {_literal(key)}")
+        else:
+            from tempfile import TemporaryFile
+
+            # Lance consumes the Arrow stream in a different thread. Finish reading
+            # the caller's SQLite cursor before handing the input to Lance.
+            with TemporaryFile() as staged:
+                with pa.ipc.new_stream(staged, CHUNK_SCHEMA) as writer:
+                    writer.write_batch(first)
+                    for batch in stream:
+                        writer.write_batch(batch)
+                staged.seek(0)
+                with pa.ipc.open_stream(staged) as reader:
+                    (self.chunks.merge_insert(["path", "chunk_id"])
+                     .when_matched_update_all().when_not_matched_insert_all()
+                     .when_not_matched_by_source_delete(f"path = {_literal(key)}").execute(reader))
+            self._stored_paths[self._absolute_path(key)] = key
+        self._store_documents([document_record(key, sample, language=language)])
 
     def _ensure_fts_index(self):
         from lancedb.index import FTS

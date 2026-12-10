@@ -76,7 +76,8 @@ def docx_blueprint(get_db, get_processor, wake, publish_lock):
                 path,
                 get_processor().cache_key,
                 index_path=key,
-                qualify=docx.qualify,
+                qualify=docx.qualify_stream,
+                index_intent="reuse_only",
                 limit=docx.LIMIT,
             )
         wake()

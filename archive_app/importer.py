@@ -2,11 +2,14 @@
 
 import hashlib
 from contextlib import nullcontext
+import json
 from pathlib import Path
 
 from archive_app.document_metadata import canonical_source_path, chunk_metadata
+from archive_app.archive_db import _literal
 from archive_app.history.store import Store
 from archive_app.memory_guard import check_memory
+from archive_app.index_staging import staging
 
 
 def _source_version(path):
@@ -34,13 +37,19 @@ def _capture_if_tracked(store, path, key, db, processor_key):
     result = store.capture_source(path, processor_key, index_path=key)
     status = result["index_status"]
     return {
-        "count": db.document_chunks(result["index_path"], ["chunk_id"]).num_rows,
+        "count": db.chunks.count_rows(f"path = {_literal(result['index_path'])}"),
         "unchanged": result["unchanged"] and status == "complete",
         "index_status": status,
     }
 
 
-def import_file(path, db, processor, *, publish_lock=None):
+def import_file(path, db, processor, *, publish_lock=None, admission=None):
+    stage_document = getattr(processor, "stage_document", None)
+    with staging() if stage_document else nullcontext() as stage:
+        return _import_file(path, db, processor, publish_lock, admission, stage)
+
+
+def _import_file(path, db, processor, publish_lock, admission, stage):
     """Import one file and return its passage count and unchanged status.
 
     A processor's cache_key identifies its conversion and encoding settings.
@@ -52,6 +61,8 @@ def import_file(path, db, processor, *, publish_lock=None):
     initial = _source_version(path)
     key = db.indexed_path(str(path))
     processor_key = processor.cache_key
+    if stage is not None and isinstance(processor_key, str) and processor_key.startswith("pending:"):
+        processor_key = None
     uri = getattr(getattr(db, "db", None), "uri", None)
     store = Store(uri) if isinstance(uri, (str, Path)) else None
     if tracked := _capture_if_tracked(store, path, key, db, processor_key):
@@ -62,21 +73,30 @@ def import_file(path, db, processor, *, publish_lock=None):
     if processor_key is not None:
         with path.open("rb") as source:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
-        previous = db.catalog_chunks(key)
-        receipt = {"processor": processor_key, "sha256": digest, "count": len(previous)}
-        receipts = [_receipt(row["metadata_json"]) for row in previous]
-        unchanged = bool(previous) and all(old == receipt for old in receipts)
-        if not unchanged and any(old.get("processor") == processor_key for old in receipts):
-            vectors = _previous_vectors(db, key, processor_key)
+        if stage is None:
+            previous = db.catalog_chunks(key)
+            count = len(previous)
+            receipt = {"processor": processor_key, "sha256": digest, "count": count}
+            receipts = [_receipt(row["metadata_json"]) for row in previous]
+            unchanged = bool(previous) and all(old == receipt for old in receipts)
+            if not unchanged and any(old.get("processor") == processor_key for old in receipts):
+                vectors = _previous_vectors(db, key, processor_key)
+        else:
+            count, record = db.inspect_import(key, digest, processor_key)
+            unchanged = bool(count)
+            receipt = {"processor": processor_key, "sha256": digest, "count": count}
 
     if not unchanged:
-        rows = processor.process_document(str(path), cached_vectors=vectors)
+        with admission if admission is not None else nullcontext():
+            rows = (processor.stage_document(str(path), stage, uri, key, processor_key)
+                    if stage is not None else processor.process_document(str(path), cached_vectors=vectors))
         if not rows:
             raise ValueError("No readable passages found.")
         if receipt is not None:
             receipt["count"] = len(rows)
-            for row in rows:
-                row.setdefault("metadata", {})["_import"] = receipt
+            if stage is None:
+                for row in rows:
+                    row.setdefault("metadata", {})["_import"] = receipt
     # A web retrieval can read the match and then its neighboring passages.
     with publish_lock if publish_lock is not None else nullcontext():
         check_memory()
@@ -85,7 +105,22 @@ def import_file(path, db, processor, *, publish_lock=None):
         if _source_version(path) != initial:
             raise ValueError("Source changed during import. Retry the file.")
         if unchanged:
-            db.sync_document(key, previous)
-            return {"count": len(previous), "unchanged": True}
-        db.write(rows, replace_path=str(path))
+            if stage is None:
+                db.sync_document(key, previous)
+            else:
+                db.sync_document_record(key, record)
+            return {"count": count, "unchanged": True}
+        if stage is None:
+            db.write(rows, replace_path=str(path))
+        else:
+            def records():
+                for row in rows:
+                    meta = row.get("metadata", {})
+                    if receipt is not None:
+                        meta["_import"] = receipt
+                    yield dict(path=key, chunk_id=row["chunk_id"], text=row["text"],
+                               embedding_text=row["embedding_text"], vector=row["vector"],
+                               metadata_json=json.dumps(meta, ensure_ascii=False))
+
+            db.replace_document_batches(key, records())
     return {"count": len(rows), "unchanged": False}

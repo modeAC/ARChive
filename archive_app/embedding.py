@@ -24,9 +24,9 @@ def _limit_mps_allocations(headroom):
     mps.set_per_process_memory_fraction(fraction)
 
 
-def chunk_document(
+def _iter_document_chunks(
     path, converter, tokenizer, *, max_tokens=config.chunk_tokens, merge_peers=config.merge_peers
-) -> list[dict]:
+):
     from docling.chunking import HybridChunker
     from docling.datamodel.base_models import ConversionStatus
     from docling_core.transforms.chunker.tokenizer.huggingface import HuggingFaceTokenizer
@@ -47,7 +47,6 @@ def chunk_document(
         merge_peers=merge_peers,
     )
 
-    rows = []
     for index, chunk in enumerate(chunker.chunk(dl_doc=document)):
         metadata = {
             "source": path,
@@ -57,16 +56,17 @@ def chunk_document(
                 for item in chunk.meta.doc_items
             ],
         }
-        rows.append(
-            {
-                "path": path,
-                "chunk_id": f"c{index}",
-                "text": chunk.text,
-                "embedding_text": chunker.contextualize(chunk),
-                "metadata": metadata,
-            }
-        )
-    return rows
+        yield {
+            "path": path,
+            "chunk_id": f"c{index}",
+            "text": chunk.text,
+            "embedding_text": chunker.contextualize(chunk),
+            "metadata": metadata,
+        }
+
+
+def chunk_document(*args, **kwargs):
+    return list(_iter_document_chunks(*args, **kwargs))
 
 
 class Embedder:
@@ -80,6 +80,8 @@ class Embedder:
 
     @cached_property
     def device_type(self):
+        if self.settings.embedding_device == "cpu":
+            return "cpu"
         import torch
 
         device = torch.accelerator.current_accelerator(check_available=True)
@@ -153,6 +155,8 @@ class Embedder:
             self.settings.merge_peers,
             self.settings.pdf_mode,
             self.precision,
+            self.device_type,
+            # The pinned model revision fixes dtype when the policy is "model".
         ]
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
@@ -163,12 +167,13 @@ class Embedder:
         from sentence_transformers import SentenceTransformer
 
         headroom = self._memory_headroom()
-        if torch.backends.mps.is_available():
+        if self.device_type == "mps":
             _limit_mps_allocations(headroom)
         options = {} if self.precision == "model" else {"model_kwargs": {"dtype": self.precision}}
         return SentenceTransformer(
             self.settings.embedding_model,
             revision=self.settings.resolved_embedding_revision,
+            device=self.device_type,
             **options,
         )
 
@@ -200,10 +205,16 @@ class Embedder:
         return self._encode(queries, prompt_name="query")
 
     def chunks(self, path, *, max_tokens=None, merge_peers=None):
+        return self._chunk(path, chunk_document, max_tokens, merge_peers)
+
+    def iter_chunks(self, path):
+        return self._chunk(path, _iter_document_chunks, None, None)
+
+    def _chunk(self, path, chunk, max_tokens, merge_peers):
         with self.model_lock:
             tokenizer = self.chunk_tokenizer
         auto_pdf = self.settings.pdf_mode == "auto" and Path(path).suffix.lower() == ".pdf"
-        return chunk_document(
+        return chunk(
             path,
             self.pdf_converter if auto_pdf else self.converter,
             tokenizer,

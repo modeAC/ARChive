@@ -54,9 +54,23 @@ def unsupported(feature):
     )
 
 
-def _relationships(part, body, names):
+def _xml_children(source):
+    stack = []
+    for event, node in ET.iterparse(source, events=("start", "end")):
+        if event == "start":
+            stack.append(node)
+        else:
+            stack.pop()
+            if len(stack) == 1:
+                yield node
+            if stack:
+                stack[-1].remove(node)
+            node.clear()
+
+
+def _relationships(part, source, names):
     base = posixpath.dirname(posixpath.dirname(part))
-    for rel in ET.fromstring(body):
+    for rel in _xml_children(source):
         kind = rel.get("Type", "")
         if "digital-signature" in kind:
             unsupported("a digital signature")
@@ -71,37 +85,55 @@ def _relationships(part, body, names):
             raise ValueError("A referenced Word package part is missing")
 
 
-def _inspect_word_part(name, body):
-    xml = ET.fromstring(body)
-    if name == "word/document.xml" and (
-        xml.tag != WORD + "document" or xml.find(WORD + "body") is None
-    ):
+def _inspect_word_part(name, source):
+    story = name == "word/document.xml" or name.startswith(
+        ("word/header", "word/footer", "word/footnotes", "word/endnotes")
+    )
+    content_tags = {WORD + tag for tag in ("drawing", "pict", "object", "fldSimple", "instrText", "sym")}
+    stack = []
+    tags = set()
+    has_body = valid_root = has_content = False
+    for event, node in ET.iterparse(source, events=("start", "end")):
+        if event == "start":
+            if not stack:
+                valid_root = node.tag == WORD + "document"
+            if len(stack) == 1 and node.tag == WORD + "body":
+                has_body = True
+            tag = node.tag
+            if tag in {WORD + "documentProtection", WORD + "writeProtection", WORD + "altChunk"}:
+                tags.add(tag)
+            if tag in REVIEW_TAGS or tag.startswith(WORD) and tag.endswith("PrChange"):
+                tags.add("review")
+            stack.append(node)
+        else:
+            if story and (node.tag in content_tags or node.tag.endswith("}t") and (node.text or "").strip()):
+                has_content = True
+            stack.pop()
+            if stack:
+                stack[-1].remove(node)
+            node.clear()
+    if name == "word/document.xml" and not (valid_root and has_body):
         raise ValueError("Missing document body")
-    tags = {node.tag for node in xml.iter()}
     if tags & {WORD + "documentProtection", WORD + "writeProtection"}:
         unsupported("editing restrictions")
-    if tags & REVIEW_TAGS or any(t.startswith(WORD) and t.endswith("PrChange") for t in tags):
+    if "review" in tags:
         unsupported("tracked changes")
     if WORD + "altChunk" in tags:
         unsupported("embedded alternate-format content")
-
-    if name == "word/document.xml" or name.startswith(
-        ("word/header", "word/footer", "word/footnotes", "word/endnotes")
-    ):
-        if tags & {
-            WORD + k for k in ("drawing", "pict", "object", "fldSimple", "instrText", "sym")
-        }:
-            return True
-        return any((n.text or "").strip() for n in xml.iter() if n.tag.endswith("}t"))
-    return False
+    return has_content
 
 
 def qualify(data):
-    """Validate the editable package and report whether its stories contain content."""
-    if len(data) > LIMIT:
+    return qualify_stream(BytesIO(data))
+
+
+def qualify_stream(source):
+    """Validate a seekable DOCX package and report whether its stories contain content."""
+    source.seek(0, 2)
+    if source.tell() > LIMIT:
         raise HistoryError(413, "file_too_large", "DOCX files must fit in 32 MiB.")
     try:
-        with ZipFile(BytesIO(data)) as package:
+        with ZipFile(source) as package:
             parts = package.infolist()
             expanded = sum(p.file_size for p in parts)
             if len(parts) > 4096 or expanded > EXPANDED_LIMIT:
@@ -137,31 +169,39 @@ def qualify(data):
                 unsupported("macros or embedded objects")
             if "word/document.xml" not in names:
                 raise ValueError("Missing Word content")
-            types = ET.fromstring(package.read("[Content_Types].xml"))
-            if not any(
-                n.get("PartName") == "/word/document.xml" and n.get("ContentType") == MAIN
-                for n in types.findall(CONTENT_TYPES + "Override")
-            ):
-                raise ValueError("Expected a Word document")
-            root_rels = ET.fromstring(package.read("_rels/.rels"))
-            if not any(
-                r.get("Type", "").endswith("/officeDocument")
-                and r.get("Target", "").lstrip("/") == "word/document.xml"
-                and r.get("TargetMode") != "External"
-                for r in root_rels.findall(REL + "Relationship")
-            ):
-                raise ValueError("Missing main relationship")
+            with package.open("[Content_Types].xml") as types:
+                matches = (
+                    node.tag == CONTENT_TYPES + "Override"
+                    and node.get("PartName") == "/word/document.xml"
+                    and node.get("ContentType") == MAIN
+                    for node in _xml_children(types)
+                )
+                if not sum(matches):
+                    raise ValueError("Expected a Word document")
+            with package.open("_rels/.rels") as root_rels:
+                matches = (
+                    node.tag == REL + "Relationship"
+                    and node.get("Type", "").endswith("/officeDocument")
+                    and node.get("Target", "").lstrip("/") == "word/document.xml"
+                    and node.get("TargetMode") != "External"
+                    for node in _xml_children(root_rels)
+                )
+                if not sum(matches):
+                    raise ValueError("Missing main relationship")
             has_content = False
             for part in parts:
                 # Reading all members also verifies their CRC before accepting an upload.
-                body = package.read(part)
                 name = part.filename.lower()
                 if name.startswith("word/comments"):
                     unsupported("review comments")
-                if name.endswith(".rels"):
-                    _relationships(part.filename, body, names)
-                if name.startswith("word/") and name.endswith(".xml"):
-                    has_content |= _inspect_word_part(name, body)
+                with package.open(part) as member:
+                    if name.endswith(".rels"):
+                        _relationships(part.filename, member, names)
+                    elif name.startswith("word/") and name.endswith(".xml"):
+                        has_content |= _inspect_word_part(name, member)
+                    else:
+                        while member.read(1024 * 1024):
+                            pass
             return has_content
     except (
         BadZipFile,
@@ -182,23 +222,29 @@ def qualify(data):
 @lru_cache(maxsize=32)
 def _edit_reason(path, fingerprint):
     # Cache the qualification result, never document bytes. Saves validate again.
-    from archive_app.history.file_writes import read_file
-
     try:
-        qualify(read_file(path, LIMIT))
+        with path.open("rb") as source:
+            qualify_stream(source)
     except HistoryError as exc:
+        if exc.code == "memory_limit":
+            raise
         return exc.message
     return None
 
 
-def capabilities(path, trashed):
+def capabilities(path, trashed, *, lightweight=False):
     reason = "Restore this file from Trash to edit it." if trashed else None
     if not reason:
         try:
             st = path.stat()
+            if lightweight:
+                return dict(can_edit_docx=st.st_size <= LIMIT, can_restore_to_disk=st.st_size <= LIMIT,
+                            edit_reason=None if st.st_size <= LIMIT else "DOCX files must fit in 32 MiB.")
             reason = _edit_reason(
                 path, (st.st_dev, st.st_ino, st.st_size, st.st_ctime_ns, st.st_mtime_ns)
             )
+        except HistoryError as exc:
+            reason = exc.message
         except OSError:
             reason = "The Word file is unavailable on disk."
     return dict(

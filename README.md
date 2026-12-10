@@ -113,6 +113,15 @@ npm --prefix frontend/docx-editor run build
 
 Keep Node.js on your path and the installed `frontend/docx-editor/node_modules` directory in place when starting Flask; ARChive uses them to render saved Word pages for indexing. **Collection → Edit DOCX** opens a full-window editor with a formatting toolbar and a Collection column. Collapse the column to the left rail to give the page more room. **Insert citation** creates an ordinary Word hyperlink to a pinned passage.
 
+For repeated edits, open a Word document in the reader and choose **Edit in a new tab**.
+Closing that editor releases the tab while keeping the Collection workspace open.
+Opening an already indexed Word file captures its original. If the index has no verified
+receipt, background indexing waits for a changed save or **Index this revision** in the
+reader. Saved diffs are available while embeddings are off.
+
+To warm embeddings on the CPU on Apple Silicon, set `ARCHIVE_EMBEDDING_DEVICE=cpu`
+before startup. The default `auto` uses the available accelerator.
+
 After saving, **View changes** compares the saved Word revisions even while indexing is pending. When ARChive has compatible rendered pages for both revisions, it rechunks the edited region and two pages on either side, reusing unchanged embeddings. Older revisions without compatible page data can require a full indexing pass. Page numbers follow the bundled editor's layout and fonts.
 
 The **Embeddings** control shows loading and availability separately from the chat model. Embeddings warm up on startup when enabled. Turn them off to unload the model and pause updates that need vectors. Keyword search, saved revisions, and Word editing remain available. Enabling embeddings resumes pending revision work.
