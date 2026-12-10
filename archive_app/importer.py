@@ -88,8 +88,11 @@ def _import_file(path, db, processor, publish_lock, admission, stage):
 
     if not unchanged:
         with admission if admission is not None else nullcontext():
-            rows = (processor.stage_document(str(path), stage, uri, key, processor_key)
-                    if stage is not None else processor.process_document(str(path), cached_vectors=vectors))
+            if stage is None:
+                rows = processor.process_document(str(path), cached_vectors=vectors)
+            else:
+                prior_key = processor_key if db.read_document(key) else None
+                rows = processor.stage_document(str(path), stage, uri, key, prior_key)
         if not rows:
             raise ValueError("No readable passages found.")
         if receipt is not None:

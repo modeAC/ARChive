@@ -43,12 +43,12 @@ class StagedRows:
 
 
 def process_staged(processor, path, stage, uri, key, fingerprint, cache_path=None):
-    from archive_app.archive_db import _literal
-    from archive_app.importer import _receipt
-
     table = None
     if fingerprint:
         import lancedb
+
+        from archive_app.archive_db import _literal
+        from archive_app.importer import _receipt
 
         table = lancedb.connect(uri).open_table("chunks")
         table.checkout(table.version)
