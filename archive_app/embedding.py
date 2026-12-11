@@ -225,12 +225,18 @@ class Embedder:
     def _chunk(self, path, chunk, max_tokens, merge_peers):
         with self.model_lock:
             tokenizer = self.chunk_tokenizer
+        max_tokens = self.settings.chunk_tokens if max_tokens is None else max_tokens
+        profile = self.settings.onnx_profile
+        if profile:
+            # Docling counts the contextualized text. The encoder also adds a prefix and special tokens.
+            overhead = len(tokenizer.encode(profile.passage_prefix))
+            max_tokens = min(max_tokens, profile.max_seq_length - overhead)
         auto_pdf = self.settings.pdf_mode == "auto" and Path(path).suffix.lower() == ".pdf"
         return chunk(
             path,
             self.pdf_converter if auto_pdf else self.converter,
             tokenizer,
-            max_tokens=self.settings.chunk_tokens if max_tokens is None else max_tokens,
+            max_tokens=max_tokens,
             merge_peers=self.settings.merge_peers if merge_peers is None else merge_peers,
         )
 

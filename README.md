@@ -43,24 +43,26 @@ Agent search starts a new lookup. **Continue in chat** carries the results into 
 Select the embedding model at launch. The first launch of a model downloads its pinned Hugging Face files. Each process warms one model when embeddings are enabled.
 
 ```sh
-python -m archive_app.launch --embedding-model e5-small
+python -m archive_app.launch --embedding-model minilm-l12
 python -m archive_app.launch --help
 ```
 
 | Launch model | Encoder | Dimensions | Default worker limit |
 |---|---|---:|---:|
 | `qwen` (default) | Qwen3-Embedding-0.6B, PyTorch | 1,024 | 3,072 MiB |
-| `bge-small` | BGE-small-en-v1.5, English, CPU INT8 | 384 | 768 MiB |
+| `minilm-l12` | Multilingual MiniLM-L12-v2, CPU INT8 | 384 | 1,216 MiB |
 | `e5-small` | Multilingual E5-small, CPU INT8 | 384 | 1,152 MiB |
 | `e5-large` | Multilingual E5-large, CPU INT8 | 1,024 | 2,048 MiB |
 
-In a managed CPU import of six public Markdown files on a 16 GiB Apple M2, E5-small took 4.8 seconds at a 989 MiB peak worker footprint, E5-large took 10.7 seconds at 1,434 MiB, BGE-small took 6.1 seconds at 413 MiB, and Qwen took 143.6 seconds at 685 MiB. In a separate 293-passage multilingual retrieval check, the models returned supporting evidence in the first five results for 10, 11, 6 and 9 of the 11 answerable questions, respectively. E5-large hit the system reserve on its first import and completed on retry with the same budget.
+MiniLM uses the publisher’s 128-token input window. ARChive budgets up to 126 tokens for passage text and headings, leaving room for the two special tokens. A MiniLM launch opens its own archive. Import original files into it, including files previously indexed with BGE. Existing BGE archives stay on disk. [MiniLM model card](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2)
+
+On an Apple M2 CPU with 16 GiB RAM, E5-small imported six Markdown files in 4.8 s, MiniLM in 5.4 s, E5-large in 10.7 s, and Qwen in 143.6 s. Their peak worker footprints were 989, 1,030, 1,434, and 685 MiB respectively. On a separate six-language test over 24 tutorials, the first five search results contained a reviewed supporting passage for 9, 5, 11, and 10 of 11 questions respectively. E5-large ranked the answer first for eight questions. E5-small is a good starting point for a new CPU archive.
 
 Qwen opens the original archive at `ex_lancedb/`. Each replacement opens a separate on-disk sibling, such as `ex_lancedb.e5-small/`, with its own collection, history and embedding toggle. Import the files you want into that profile once. Switching back reopens its saved index. Only the active archive is opened. The OS manages reclaimable filesystem cache. Use `--archive /path/to/library` or `ARCHIVE_DB` to choose the common base name.
 
 The worker's limit includes document conversion. The supervisor checks its process tree during startup, indexing, search and idle time. Exceeding the sampled limit stops that worker and reports the reason in the Embeddings control. The system reserve and whole-application watchdog apply independently. To override a worker budget, pass e.g. `--embedding-model e5-large --embedding-memory-mib 1792`. The same settings are available through `ARCHIVE_EMBEDDING_MODEL` and `ARCHIVE_EMBEDDING_MEMORY_MIB`.
 
-Imports use a 256-token chunk budget with peer merging enabled. Set `ARCHIVE_PORT` for the web port or `MLX_BASE_URL` for the chat endpoint. [Configuration](config.py)
+Imports target 256 tokens with peer merging enabled, subject to the selected encoder’s input limit. Set `ARCHIVE_PORT` for the web port or `MLX_BASE_URL` for the chat endpoint. [Configuration](config.py)
 
 ### Indexing settings
 
