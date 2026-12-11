@@ -5,15 +5,16 @@ import os
 import sys
 from pathlib import Path
 
-from archive_app.embedding_profiles import PROFILES
+from archive_app.embedding_profiles import DEFAULT_PROFILE_NAME, PROFILES
 
 
 def main():
     budgets = ", ".join(f"{name} {p.memory_mib} MiB" for name, p in PROFILES.items())
     parser = argparse.ArgumentParser(description=__doc__, epilog=f"Default worker budgets: {budgets}.")
-    parser.add_argument("--embedding-model", choices=PROFILES, help="Embedding profile and library")
+    parser.add_argument("--embedding-model", choices=PROFILES,
+                        help=f"Embedding profile and library (default: {DEFAULT_PROFILE_NAME})")
     parser.add_argument("--embedding-memory-mib", type=int, help="Override this worker's memory budget")
-    parser.add_argument("--archive", help="Base archive path (each replacement uses a sibling directory)")
+    parser.add_argument("--archive", help="Base archive path (each profile uses a sibling directory)")
     args = parser.parse_args()
     if args.embedding_memory_mib is not None and args.embedding_memory_mib <= 0:
         parser.error("--embedding-memory-mib must be positive")

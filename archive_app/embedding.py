@@ -3,25 +3,12 @@ import json
 import os
 import re
 from contextlib import nullcontext
-from copy import deepcopy
 from functools import cached_property
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from archive_app.memory_guard import check_memory
 from config import config
-
-
-def _limit_mps_allocations(headroom):
-    import torch
-
-    mps = torch.mps
-    ceiling = mps.driver_allocated_memory() + headroom
-    fraction = min(1.0, ceiling / mps.recommended_max_memory())
-    configured = float(os.getenv("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0"))
-    if configured > 0:
-        fraction = min(fraction, configured)
-    mps.set_per_process_memory_fraction(fraction)
 
 
 def _iter_document_chunks(
@@ -78,37 +65,19 @@ class Embedder:
     def _memory_headroom(self):
         return self.memory_check() if self.memory_check is not None else check_memory()
 
-    @cached_property
-    def device_type(self):
-        if self.settings.onnx_profile or self.settings.embedding_device == "cpu":
-            return "cpu"
-        import torch
-
-        device = torch.accelerator.current_accelerator(check_available=True)
-        return device.type if device is not None else "cpu"
-
-    @property
-    def precision(self):
-        if self.settings.onnx_profile:
-            return "int8"
-        if self.settings.embedding_precision != "auto":
-            return self.settings.embedding_precision
-        return "float16" if self.device_type in ("cuda", "mps") else "model"
+    device_type = "cpu"
+    precision = "int8"
 
     @property
     def batch_size(self):
-        if self.settings.embedding_batch_size is not None:
-            return self.settings.embedding_batch_size
-        if self.settings.onnx_profile:
-            return 1
-        return 8 if self.device_type == "mps" else 32
+        return self.settings.embedding_batch_size or 1
 
     @cached_property
     def cache_key(self):
         """Identity of this processor's extraction and document-vector inputs."""
         from huggingface_hub.constants import HF_HUB_CACHE
 
-        revision = self.settings.resolved_embedding_revision or ""
+        revision = self.settings.embedding_profile.revision
         if (
             not re.fullmatch(r"[0-9a-fA-F]{40}", revision)
             or Path(self.settings.embedding_model).is_dir()
@@ -160,39 +129,21 @@ class Embedder:
             self.settings.pdf_mode,
             self.precision,
             self.device_type,
-            # The pinned model revision fixes dtype when the policy is "model".
+            self.settings.embedding_profile.index_identity,
+            self.batch_size,
         ]
-        if self.settings.onnx_profile:
-            identity.extend([self.settings.onnx_profile.index_identity, self.batch_size])
         return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
 
     @cached_property
     def model(self):
         self._memory_headroom()
-        if self.settings.onnx_profile:
-            from archive_app.onnx_encoder import OnnxEncoder
+        from archive_app.onnx_encoder import OnnxEncoder
 
-            return OnnxEncoder(self.settings.onnx_profile)
-        import torch
-        from sentence_transformers import SentenceTransformer
-
-        headroom = self._memory_headroom()
-        if self.device_type == "mps":
-            _limit_mps_allocations(headroom)
-        options = {} if self.precision == "model" else {"model_kwargs": {"dtype": self.precision}}
-        return SentenceTransformer(
-            self.settings.embedding_model,
-            revision=self.settings.resolved_embedding_revision,
-            device=self.device_type,
-            **options,
-        )
+        return OnnxEncoder(self.settings.embedding_profile)
 
     @cached_property
     def chunk_tokenizer(self):
-        # Encoding changes the tokenizer's padding/truncation state during a query.
-        if self.settings.onnx_profile:
-            return self.model.chunk_tokenizer()
-        return deepcopy(self.model.tokenizer)
+        return self.model.chunk_tokenizer()
 
     @cached_property
     def converter(self):
@@ -208,9 +159,7 @@ class Embedder:
 
     def _encode(self, texts, **kwargs):
         model = self.model
-        headroom = self._memory_headroom()
-        if getattr(getattr(model, "device", None), "type", None) == "mps":
-            _limit_mps_allocations(headroom)
+        self._memory_headroom()
         return model.encode(texts, **kwargs)
 
     def process_query(self, queries):
@@ -226,11 +175,10 @@ class Embedder:
         with self.model_lock:
             tokenizer = self.chunk_tokenizer
         max_tokens = self.settings.chunk_tokens if max_tokens is None else max_tokens
-        profile = self.settings.onnx_profile
-        if profile:
-            # Docling counts the contextualized text. The encoder also adds a prefix and special tokens.
-            overhead = len(tokenizer.encode(profile.passage_prefix))
-            max_tokens = min(max_tokens, profile.max_seq_length - overhead)
+        profile = self.settings.embedding_profile
+        # Docling counts the contextualized text. The encoder also adds a prefix and special tokens.
+        overhead = len(tokenizer.encode(profile.passage_prefix))
+        max_tokens = min(max_tokens, profile.max_seq_length - overhead)
         auto_pdf = self.settings.pdf_mode == "auto" and Path(path).suffix.lower() == ".pdf"
         return chunk(
             path,

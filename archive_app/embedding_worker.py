@@ -116,7 +116,7 @@ class ManagedEmbedder:
 
     @property
     def cache_key(self):
-        """Do not import PyTorch or start a worker when creating a revision receipt."""
+        """Creating a revision receipt only needs the cached processor identity."""
         with self._lock:
             return self._key
 

@@ -15,7 +15,6 @@ from archive_app.document_metadata import (
     language_code,
 )
 from archive_app.history.store import Store
-from archive_app.embedding_profiles import PROFILES
 from config import config, profile
 
 CHUNK_COLUMNS = ("path", "chunk_id", "text", "embedding_text", "metadata_json")
@@ -31,8 +30,7 @@ CHUNK_SCHEMA = pa.schema(
     ]
 )
 ENCODER_METADATA = b"archive.embedding"
-if profile != PROFILES["qwen"]:
-    CHUNK_SCHEMA = CHUNK_SCHEMA.with_metadata({ENCODER_METADATA: profile.index_identity.encode()})
+CHUNK_SCHEMA = CHUNK_SCHEMA.with_metadata({ENCODER_METADATA: profile.index_identity.encode()})
 
 DOCUMENT_SCHEMA = pa.schema(
     [
@@ -77,25 +75,19 @@ class VectorHandler:
         root = Path(self.db.uri)
         legacy, current = root / "docs.lance", root / "chunks.lance"
         if legacy.is_dir():
-            if profile != PROFILES["qwen"]:
-                raise ValueError("Legacy archives require the Qwen embedding profile.")
-            if current.exists():
-                raise FileExistsError(f"Both {legacy} and {current} exist")
-            try:
-                legacy.rename(current)
-            except FileNotFoundError:
-                if not current.is_dir():
-                    raise
+            raise ValueError(f"Legacy archive {root} requires re-importing the original files "
+                             "into a new profile archive.")
 
         if current.exists():
             self.chunks = self.db.open_table("chunks")
         else:
             self.chunks = self.db.create_table("chunks", schema=CHUNK_SCHEMA, exist_ok=True)
         schema = self.chunks.schema
-        identity = (schema.metadata or {}).get(ENCODER_METADATA, PROFILES["qwen"].index_identity.encode())
-        if identity != profile.index_identity.encode() or schema.field("vector").type != CHUNK_SCHEMA.field("vector").type:
+        identity = (schema.metadata or {}).get(ENCODER_METADATA)
+        if (identity != profile.index_identity.encode()
+                or schema.field("vector").type != CHUNK_SCHEMA.field("vector").type):
             raise ValueError(f"Archive {root} is incompatible with {profile.model}. "
-                             "Select its original launch profile or use a new archive base.")
+                             "Use the matching profile archive or re-import the original files into a new one.")
         self.documents = self.db.create_table("documents", schema=DOCUMENT_SCHEMA, exist_ok=True)
 
         indexed = _paths(self.chunks)

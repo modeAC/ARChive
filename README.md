@@ -40,7 +40,7 @@ Agent search starts a new lookup. **Continue in chat** carries the results into 
 
 ## Configuration and data
 
-Select the embedding model at launch. The first launch of a model downloads its pinned Hugging Face files. Each process warms one model when embeddings are enabled.
+ARChive starts with multilingual E5-small. Select another embedding model at launch with `--embedding-model`. The first launch of a model downloads its pinned Hugging Face files. Each process warms one model when embeddings are enabled.
 
 ```sh
 python -m archive_app.launch --embedding-model minilm-l12
@@ -49,16 +49,15 @@ python -m archive_app.launch --help
 
 | Launch model | Encoder | Dimensions | Default worker limit |
 |---|---|---:|---:|
-| `qwen` (default) | Qwen3-Embedding-0.6B, PyTorch | 1,024 | 3,072 MiB |
 | `minilm-l12` | Multilingual MiniLM-L12-v2, CPU INT8 | 384 | 1,216 MiB |
-| `e5-small` | Multilingual E5-small, CPU INT8 | 384 | 1,152 MiB |
+| `e5-small` (default) | Multilingual E5-small, CPU INT8 | 384 | 1,152 MiB |
 | `e5-large` | Multilingual E5-large, CPU INT8 | 1,024 | 2,048 MiB |
 
-MiniLM uses the publisher’s 128-token input window. ARChive budgets up to 126 tokens for passage text and headings, leaving room for the two special tokens. A MiniLM launch opens its own archive. Import original files into it, including files previously indexed with BGE. Existing BGE archives stay on disk. [MiniLM model card](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2)
+MiniLM uses the publisher’s 128-token input window. ARChive budgets up to 126 tokens for passage text and headings, leaving room for the two special tokens. [MiniLM model card](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2)
 
-On an Apple M2 CPU with 16 GiB RAM, E5-small imported six Markdown files in 4.8 s, MiniLM in 5.4 s, E5-large in 10.7 s, and Qwen in 143.6 s. Their peak worker footprints were 989, 1,030, 1,434, and 685 MiB respectively. On a separate six-language test over 24 tutorials, the first five search results contained a reviewed supporting passage for 9, 5, 11, and 10 of 11 questions respectively. E5-large ranked the answer first for eight questions. E5-small is a good starting point for a new CPU archive.
+On an Apple M2 CPU with 16 GiB RAM, E5-small imported six Markdown files in 4.8 s, MiniLM in 5.4 s, and E5-large in 10.7 s. Their peak worker footprints were 989, 1,030, and 1,434 MiB respectively. On a separate six-language test over 24 tutorials, the first five search results contained a reviewed supporting passage for 9, 5, and 11 of 11 questions respectively. E5-large ranked the answer first for eight questions. E5-small is a good starting point for a new CPU archive.
 
-Qwen opens the original archive at `ex_lancedb/`. Each replacement opens a separate on-disk sibling, such as `ex_lancedb.e5-small/`, with its own collection, history and embedding toggle. Import the files you want into that profile once. Switching back reopens its saved index. Only the active archive is opened. The OS manages reclaimable filesystem cache. Use `--archive /path/to/library` or `ARCHIVE_DB` to choose the common base name.
+Each model opens its own on-disk archive, such as `ex_lancedb.e5-small/`, with its own collection, revision history, and embedding toggle. Selecting a previously used profile reopens its saved index. To move from Qwen or BGE, import your original documents into the profile you choose. The old archive and its history stay on disk. Only the selected archive is opened. Use `--archive /path/to/library` or `ARCHIVE_DB` to set the common base name.
 
 The worker's limit includes document conversion. The supervisor checks its process tree during startup, indexing, search and idle time. Exceeding the sampled limit stops that worker and reports the reason in the Embeddings control. The system reserve and whole-application watchdog apply independently. To override a worker budget, pass e.g. `--embedding-model e5-large --embedding-memory-mib 1792`. The same settings are available through `ARCHIVE_EMBEDDING_MODEL` and `ARCHIVE_EMBEDDING_MEMORY_MIB`.
 
@@ -68,20 +67,20 @@ Imports target 256 tokens with peer merging enabled, subject to the selected enc
 
 | Environment variable | Default behavior | Override |
 |---|---|---|
-| `ARCHIVE_EMBEDDING_PRECISION` | Qwen uses FP16 on CUDA/MPS and model precision on CPU. ONNX profiles use their pinned INT8 weights | Qwen supports `model`, `float16`, `bfloat16`, or `float32` |
-| `ARCHIVE_EMBEDDING_BATCH_SIZE` | 1 for INT8, 8 for Qwen on MPS, 32 for other Qwen devices | Any positive integer |
+| `ARCHIVE_EMBEDDING_PRECISION` | Pinned INT8 weights on CPU | `auto`, `model`, and `int8` all use those weights |
+| `ARCHIVE_EMBEDDING_BATCH_SIZE` | 1 passage per batch | Any positive integer |
 | `ARCHIVE_PDF_MODE` | `auto` selects native extraction for simple text PDFs | `standard` always uses full layout analysis and OCR |
 | `ARCHIVE_MEMORY_LIMIT_MIB` | The workload can use up to half of physical RAM | A positive limit in MiB |
 
 Plain, single-column text PDFs use Docling's native extractor when the extracted text agrees with the PDF text layer on every page. Scans, mixed pages, graphics, forms, and ambiguous layouts use the full converter with layout analysis and OCR. Set `ARCHIVE_PDF_MODE=standard` to use full conversion for every PDF, including plain-text documents where heading structure matters.
 
-Re-import an older file once to record its content hash and processor settings. Subsequent imports skip unchanged files. After an edit, ARChive rebuilds the passage list and reuses embeddings for identical contextualized text from that file. Changing precision or PDF policy triggers a rebuild on the next import. Changing batch size preserves cached vectors. If the source changes during processing, ARChive stops before replacing the indexed passages.
+Re-import an older file once to record its content hash and processor settings. Subsequent imports skip unchanged files. After an edit, ARChive rebuilds the passage list and reuses embeddings for identical contextualized text from that file. Changing the batch size or PDF policy triggers a rebuild on the next import. If the source changes during processing, ARChive stops before replacing the indexed passages.
 
 The default processor enables reuse for a model pinned to a Hub commit. A custom processor can supply a stable `cache_key` and implement `process_document(path, cached_vectors=...)`, or set its key to `None` to process every import. Update the key when its extraction or encoding behavior changes. For custom Docling weights, set `conversion_revision` to an identifier for those artifacts and update it when replacing them.
 
-Imports check memory before conversion, between embedding batches and before writing. They stop the folder job when available RAM falls below 25% of physical memory (up to 4 GiB), or the process reaches half the machine's RAM. Set `ARCHIVE_MEMORY_LIMIT_MIB` to override the process budget. On Apple Silicon the default PyTorch encoder also caps its Metal allocator. After freeing memory, retry the same path to skip completed files.
+Imports check memory before conversion, between embedding batches and before writing. They stop the folder job when available RAM falls below 25% of physical memory (up to 4 GiB), or the process reaches half the machine's RAM. Set `ARCHIVE_MEMORY_LIMIT_MIB` to override the process budget. After freeing memory, retry the same path to skip completed files.
 
-The startup command above also runs an external watchdog. It samples the server and its children every 250 ms and stops their process group on pressure, including during a long native PDF conversion. After a watchdog stop, restart the server and retry the import. To guard a standalone command, prefix it with `python -m archive_app.memory_guard`. With a direct `python web_app.py` launch, import checks run at stage boundaries and the Metal allocator still enforces its ceiling. A sudden allocation can exceed a sampled limit.
+The startup command above also runs an external watchdog. It samples the server and its children every 250 ms and stops their process group on pressure, including during a long native PDF conversion. After a watchdog stop, restart the server and retry the import. To guard a standalone command, prefix it with `python -m archive_app.memory_guard`. With a direct `python web_app.py` launch, import checks run at stage boundaries. A sudden allocation can exceed a sampled limit.
 
 The catalog can also be used independently from the agent.
 
@@ -141,8 +140,7 @@ Opening an already indexed Word file captures its original. If the index has no 
 receipt, background indexing waits for a changed save or **Index this revision** in the
 reader. Saved diffs are available while embeddings are off.
 
-To warm embeddings on the CPU on Apple Silicon, set `ARCHIVE_EMBEDDING_DEVICE=cpu`
-before startup. The default `auto` uses the available accelerator.
+All three embedding profiles run on CPU using ONNX Runtime.
 
 After saving, **View changes** compares the saved Word revisions even while indexing is pending. When ARChive has compatible rendered pages for both revisions, it rechunks the edited region and two pages on either side, reusing unchanged embeddings. Older revisions without compatible page data can require a full indexing pass. Page numbers follow the bundled editor's layout and fonts.
 
