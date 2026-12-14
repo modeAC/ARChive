@@ -82,7 +82,7 @@ def _import_file(path, db, processor, publish_lock, admission, stage):
             if not unchanged and any(old.get("processor") == processor_key for old in receipts):
                 vectors = _previous_vectors(db, key, processor_key)
         else:
-            count, record = db.inspect_import(key, digest, processor_key)
+            count, record = db.inspect_import(key, digest, processor_key, source_version=initial)
             unchanged = bool(count)
             receipt = {"processor": processor_key, "sha256": digest, "count": count}
 
@@ -107,6 +107,8 @@ def _import_file(path, db, processor, publish_lock, admission, stage):
             return tracked
         if _source_version(path) != initial:
             raise ValueError("Source changed during import. Retry the file.")
+        if stage is not None and processor_key is not None and processor.cache_key != processor_key:
+            raise ValueError("The embedding processor changed during import. Retry the file.")
         if unchanged:
             if stage is None:
                 db.sync_document(key, previous)

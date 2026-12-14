@@ -23,7 +23,8 @@ export async function openWordEditor(path, callbacks, revision) {
     current, frame,
     dispose() {
       frame.onload = null;
-      try { editor?.dispose(); }
+      // Cached editor bundles predating explicit React teardown lack dispose.
+      try { editor?.dispose?.(); }
       finally {
         editor = original = exported = submitted = target = null;
         frame.remove();

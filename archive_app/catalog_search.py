@@ -4,7 +4,6 @@ from datetime import datetime
 from pathlib import PureWindowsPath
 from typing import Literal
 
-from langchain_core.tools import tool
 from pydantic import BaseModel, ConfigDict
 
 from archive_app.document_metadata import language_code
@@ -115,6 +114,8 @@ def selected_paths(previous, allowed):
 
 
 def catalog_tool(db, allowed_paths, limit, previous, *, action=None, question=""):
+    from langchain_core.tools import tool
+
     if allowed_paths is not None:
         allowed_paths = list(allowed_paths)
 

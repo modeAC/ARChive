@@ -55,7 +55,11 @@ python -m archive_app.launch --help
 
 MiniLM uses the publisher’s 128-token input window. ARChive budgets up to 126 tokens for passage text and headings, leaving room for the two special tokens. [MiniLM model card](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2)
 
-On an Apple M2 CPU with 16 GiB RAM, E5-small imported six Markdown files in 4.8 s, MiniLM in 5.4 s, and E5-large in 10.7 s. Their peak worker footprints were 989, 1,030, and 1,434 MiB respectively. On a separate six-language test over 24 tutorials, the first five search results contained a reviewed supporting passage for 9, 5, and 11 of 11 questions respectively. E5-large ranked the answer first for eight questions. E5-small is a good starting point for a new CPU archive.
+On a six-language test over 24 tutorials, the first five search results contained a reviewed supporting passage for 9 of 11 questions with E5-small, 5 with MiniLM and 11 with E5-large. E5-large ranked the answer first for eight questions. E5-small is a good starting point for a new CPU archive.
+
+On first use, ARChive builds a compact vocabulary and file-backed weights from the pinned model files. The extra disk space is about 124 MiB for E5-small or MiniLM and 547 MiB for E5-large. The cache lives under `$HF_HOME/archive/<revision>` by default. Set `ARCHIVE_MODEL_CACHE` to change its root. You can remove this derived cache while ARChive is closed. ARChive verifies the files before use and rebuilds missing or damaged files. If it cannot build them, it uses the original model files, which can require more RAM. Existing indexes remain compatible.
+
+After a batch that converted documents, the app restarts the embedding worker to release the conversion libraries. The next search can pause briefly while the model reloads. Unchanged imports skip this restart. Large documents, full PDF layout analysis and OCR can still require more memory. The browser and separate MLX chat server have their own memory use outside the backend limit.
 
 Each model opens its own on-disk archive, such as `ex_lancedb.e5-small/`, with its own collection, revision history, and embedding toggle. Selecting a previously used profile reopens its saved index. To move from Qwen or BGE, import your original documents into the profile you choose. The old archive and its history stay on disk. Only the selected archive is opened. Use `--archive /path/to/library` or `ARCHIVE_DB` to set the common base name.
 

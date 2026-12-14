@@ -1,5 +1,7 @@
 import json
+from collections import Counter
 from datetime import datetime, timezone
+from itertools import batched
 from pathlib import Path
 
 import lancedb
@@ -18,6 +20,7 @@ from archive_app.history.store import Store
 from config import config, profile
 
 CHUNK_COLUMNS = ("path", "chunk_id", "text", "embedding_text", "metadata_json")
+DISTINCT_BATCH = 64
 
 CHUNK_SCHEMA = pa.schema(
     [
@@ -48,10 +51,8 @@ def _literal(value):
 
 
 def _paths(table):
-    paths = set()
     for batch in table.search().select(["path"]).limit(None).to_batches(batch_size=512):
-        paths.update(batch.column("path").to_pylist())
-    return paths
+        yield from batch.column("path").to_pylist()
 
 
 def _evidence_refs(rows):
@@ -63,6 +64,67 @@ def _evidence_refs(rows):
             if "extraction_id" in metadata:
                 row["extraction_id"] = metadata["extraction_id"]
     return rows
+
+
+def _distinct_hits(table, ranked, limit, score, min_similarity):
+    """Read bounded result pages, excluding files whose best passage is already known."""
+    def qualifies(hit):
+        return score == "_score" or min_similarity is None or 1 - hit[score] >= min_similarity
+
+    winners = {}
+    size = min(limit, DISTINCT_BATCH)
+    while True:
+        rows = ranked(size, winners).to_list()
+        first_query = not winners
+        eligible = [row for row in rows if qualifies(row)]
+        previous_scores = {hit[score] for hit in winners.values()}
+        tied = False
+        for row in eligible:
+            if row[score] in previous_scores:
+                tied = True
+            if row["path"] not in winners:
+                winners[row["path"]] = row
+                previous_scores.add(row[score])
+        finished = len(winners) >= limit or len(eligible) < size
+        # Lance can order equal scores differently when either the filter or the
+        # top-k depth changes. Replay the original depths when a winner can tie.
+        if first_query and size == limit and finished:
+            break
+        if tied or (len(eligible) == size and eligible[-1][score] in previous_scores):
+            return _tied_distinct_hits(table, ranked, limit, score, qualifies)
+        if finished:
+            break
+        size = DISTINCT_BATCH
+    return list(winners.values())[:limit]
+
+
+def _tied_distinct_hits(table, ranked, limit, score, qualifies):
+    # Rank only keys and scores at the original depths. Text is loaded once per winner.
+    depth = limit
+    while True:
+        winners = {}
+        count = 0
+        query = ranked(depth, columns=("path",)).with_row_id(True)
+        # LanceDB 0.41 exposes the native batch reader only on the table for FTS.
+        for batch in table._execute_query(query.to_query_object(), batch_size=DISTINCT_BATCH):
+            for row in batch.to_pylist():
+                if qualifies(row):
+                    count += 1
+                    winners.setdefault(row["path"], row)
+                    if len(winners) == limit:
+                        break
+            if len(winners) == limit:
+                break
+        if len(winners) == limit or count < depth:
+            break
+        depth *= 2
+    result = []
+    for group in batched(winners.values(), DISTINCT_BATCH):
+        ids = [row["_rowid"] for row in group]
+        rows = table.take_row_ids(ids).select(list(CHUNK_COLUMNS)).to_list()
+        by_path = {row["path"]: row for row in rows}
+        result.extend({**by_path[row["path"]], score: row[score]} for row in group)
+    return result
 
 
 class VectorHandler:
@@ -90,9 +152,10 @@ class VectorHandler:
                              "Use the matching profile archive or re-import the original files into a new one.")
         self.documents = self.db.create_table("documents", schema=DOCUMENT_SCHEMA, exist_ok=True)
 
-        indexed = _paths(self.chunks)
+        indexed = set(_paths(self.chunks))
         self._stored_paths = {}
         self._aliases = {}
+        self._verified_imports = {}
         # Prefer an existing absolute key when an older import also stored its relative alias.
         for path in sorted(
             indexed, key=lambda p: (not is_page_key(p) and not Path(p).is_absolute(), p)
@@ -107,7 +170,7 @@ class VectorHandler:
             else None
         )
 
-        catalog = _paths(self.documents)
+        catalog = set(_paths(self.documents))
         self._refresh_documents(indexed - catalog)
 
     @staticmethod
@@ -116,6 +179,10 @@ class VectorHandler:
 
     def indexed_path(self, path):
         return self._stored_paths.get(self._absolute_path(path), path)
+
+    def path_counts(self):
+        counts = Counter(_paths(self.chunks))
+        return {path: n for path, n in counts.items() if self.indexed_path(path) == path}
 
     def duplicate_paths(self):
         return self._aliases.copy()
@@ -179,12 +246,19 @@ class VectorHandler:
         by_id = {row["chunk_id"]: row for row in found}
         return envelope([by_id[chunk] for chunk in ids], previous, following, version, "chunk_id")
 
-    def inspect_import(self, key, digest, processor):
+    def inspect_import(self, key, digest, processor, *, source_version=None):
         """Check a receipt using metadata and fetch only the catalog sample."""
         from bisect import insort
 
         table = self.db.open_table("chunks")
         table.checkout(table.version)
+        # A different connection can repair or remove rows. Use fresh table
+        # generations, and cache only the tiny catalog record, never passages.
+        signature = (table.version, self.db.open_table("documents").version,
+                     source_version, digest, processor)
+        known = self._verified_imports.get(key)
+        if source_version and known and known[0] == signature:
+            return known[1], known[2].copy()
         where = f"path = {_literal(key)}"
         count = table.count_rows(where)
         if not count:
@@ -209,7 +283,12 @@ class VectorHandler:
         found = table.search().where(where + " AND chunk_id IN (" + ", ".join(map(_literal, ids)) + ")")
         found = found.select(["chunk_id", "text", "metadata_json"]).limit(len(ids)).to_list()
         by_id = {row["chunk_id"]: row for row in found}
-        return count, document_record(key, [by_id[chunk] for chunk in ids], language=lang[1] if lang else None)
+        record = document_record(key, [by_id[chunk] for chunk in ids], language=lang[1] if lang else None)
+        if source_version:
+            if len(self._verified_imports) >= 128:
+                self._verified_imports.clear()
+            self._verified_imports[key] = signature, count, record.copy()
+        return count, record
 
     def catalog_chunks(self, key):
         rows = self.document_chunks(key, ["chunk_id", "text", "metadata_json"]).to_pylist()
@@ -247,8 +326,16 @@ class VectorHandler:
         return rows[0] if rows else None
 
     def _present_hits(self, rows):
-        if any(is_page_key(row["path"]) for row in rows):
-            names = {p["index_path"]: p["title"] + ".md" for p in self.history.pages()}
+        pages = {row["path"] for row in rows if is_page_key(row["path"])}
+        if pages and self.history.path.is_file():
+            names = {}
+            with self.history.connect() as conn:
+                for group in batched(pages, DISTINCT_BATCH):
+                    marks = ", ".join("?" for _ in group)
+                    names.update(conn.execute(
+                        f"SELECT index_path, title || '.md' FROM documents "
+                        f"WHERE kind='page' AND index_path IN ({marks})", group
+                    ))
             for row in rows:
                 if row["path"] in names:
                     row["filename"] = names[row["path"]]
@@ -435,6 +522,9 @@ class VectorHandler:
                 "embedding_text", config=FTS(stem=False, remove_stop_words=False), replace=False
             )
 
+    def search_distinct(self, query, document_limit, **filters):
+        return self.search(query, document_limit, distinct_documents=True, **filters)
+
     def search(
         self,
         query,
@@ -443,6 +533,7 @@ class VectorHandler:
         min_similarity=None,
         source_path=None,
         source_paths=None,
+        distinct_documents=False,
     ) -> list[dict]:
         if chunk_limit < 1:
             return []
@@ -474,15 +565,31 @@ class VectorHandler:
             if not query.strip() or self.chunks.count_rows() == 0:
                 return []
             self._ensure_fts_index()
-            ranked = self.chunks.search(
-                MatchQuery(query, column="embedding_text"), query_type="fts"
-            )
-        else:
-            ranked = self.chunks.search(query).distance_type("cosine")
-        if path_filter:
-            ranked = ranked.where(path_filter, prefilter=True)
+
+        table = self.chunks
+        if distinct_documents:
+            # Follow-up rankings and any tied winners must read the same publication.
+            table = self.db.open_table("chunks")
+            table.checkout(table.version)
         score = "_score" if is_text else "_distance"
-        rows = ranked.select([*CHUNK_COLUMNS, score]).limit(chunk_limit).to_list()
+
+        def ranked(limit, excluded=(), columns=CHUNK_COLUMNS):
+            if is_text:
+                result = table.search(MatchQuery(query, column="embedding_text"), query_type="fts")
+            else:
+                result = table.search(query).distance_type("cosine")
+            clause = path_filter
+            if excluded:
+                extra = "path NOT IN (" + ", ".join(map(_literal, excluded)) + ")"
+                clause = f"{clause} AND {extra}" if clause else extra
+            if clause:
+                result = result.where(clause, prefilter=True)
+            return result.select([*columns, score]).limit(limit)
+
+        if distinct_documents:
+            rows = _distinct_hits(table, ranked, chunk_limit, score, min_similarity)
+        else:
+            rows = ranked(chunk_limit).to_list()
 
         if not is_text:
             for row in rows:

@@ -1130,7 +1130,7 @@
       state.citationData ||= new Map();
       let data = state.citationData.get(id);
       if (!data) {
-        data = api(citeAPI(id)); state.citationData.set(id, data);
+        data = api(citeAPI(id) + "?view=meta"); state.citationData.set(id, data);
         data.catch(() => state.citationData.delete(id));
       }
       data.then(c => {
@@ -1152,7 +1152,7 @@
         const state = s, panelRef = s.panel;
         insert.disabled = true;
         try {
-          const c = await api(citeAPI(id));
+          const c = await api(citeAPI(id) + "?view=meta");
           if (s !== state || panelRef !== s.panel) return;
           const label = c.title.replace(/[\[\]\r\n]/g, " ") + " · Revision " + c.ordinal;
           if (s.word) {

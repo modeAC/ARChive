@@ -24,6 +24,10 @@ def retrieve_passages(
     if document_limit < 1:
         return []
 
+    if getattr(type(db), "search_distinct", None) is not None:
+        anchors = db.search_distinct(query, document_limit, **filters)
+        return _expand_anchors(db, query, anchors, passage_mode, filters)
+
     fetch = document_limit
     while True:
         candidates = db.search(query, fetch, **filters)

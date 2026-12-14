@@ -2,7 +2,7 @@ import atexit
 import json
 import logging
 import secrets
-from collections import Counter
+from contextlib import nullcontext
 from functools import cache
 from http.client import HTTPException as HTTPClientError
 from pathlib import Path
@@ -20,10 +20,8 @@ from flask import (
     session,
     url_for,
 )
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from werkzeug.exceptions import HTTPException
 
-from archive_app.agent_handler import AgentHandler
 from archive_app.archive_db import VectorHandler
 from archive_app.catalog_search import IncompleteCatalogSelection, InvalidCatalogDate
 from archive_app.collection import collection_blueprint, place_import, validate_folder
@@ -88,7 +86,8 @@ def _history_worker(index, processor):
         try:
             if retry_after:
                 check_memory()
-            drained = drain_jobs(index, processor, publish_lock=model_lock)
+            with _indexing(processor):
+                drained = drain_jobs(index, processor, publish_lock=model_lock)
             paused = isinstance(processor, ManagedEmbedder) and processor.status()["state"] != "ready"
             retry_after = None if drained or paused else 5
         except MemoryError:
@@ -173,15 +172,15 @@ def document_rows(path):
 
 
 def library():
-    paths = db().chunks.search().select(["path"]).limit(None).to_arrow().column("path").to_pylist()
-    counts = Counter(paths)
-    return {p: n for p, n in counts.items() if db().indexed_path(p) == p}
+    return db().path_counts()
 
 
 app.register_blueprint(collection_blueprint(lambda: db(), lambda: library()))
 
 
 def transcript(agent):
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
     turns = []
     calls = {}
     for message in agent.history:
@@ -266,7 +265,7 @@ def home():
 def citation_permalink(citation_id):
     status = 200
     try:
-        citation = read_citation(Store(db().db.uri), citation_id)
+        citation = read_citation(Store(db().db.uri), citation_id, window={"limit": 0})
     except HistoryError as exc:
         if exc.status != 404:
             raise
@@ -427,6 +426,8 @@ def search():
                 **restrictions,
             )
     elif mode in {"agent", "chat"}:
+        from archive_app.agent_handler import AgentHandler
+
         sid = session.get("id")
         if not sid:
             abort(400, "Open the archive page first.")
@@ -486,59 +487,69 @@ def search():
     )
 
 
+def _indexing(processor):
+    return processor.indexing() if isinstance(processor, ManagedEmbedder) else nullcontext()
+
+
 def import_documents(paths, destination=None, retry=None):
     try:
-        roots = [paths] if isinstance(paths, Path) else paths
-        selections = retry.items() if retry else ((path, destination) for path in roots)
-        files, skipped = import_entries(selections, FORMATS)
-        with job_lock:
-            job.update(
-                total=len(files),
-                skipped=skipped,
-                _pending={file: folder for file, folder, _ in files},
-            )
-        if not files:
-            raise ValueError("No supported documents to import.")
-
-        for file, folder, scan_error in files:
-            with job_lock:
-                job["current"] = str(file)
-            result = {"path": str(file)}
-            try:
-                if scan_error or not file.is_file():
-                    raise ValueError(scan_error or "Source is unavailable.")
-                if folder is not None:
-                    validate_folder(folder)
-                check_memory()
-                index = db()
-                result.update(import_file(file, index, embedder(), publish_lock=model_lock, admission=heavy_work))
-                if result.get("index_status") in {"pending", "running"}:
-                    wake_history()
-                if folder is not None:
-                    key = index.indexed_path(str(file))
-                    result.update(key=key, folder=place_import(index, key, folder))
-                elif "id" in job:
-                    result["key"] = index.indexed_path(str(file))
-            except Exception as exc:
-                result["error"] = str(exc) or type(exc).__name__
-                if isinstance(exc, EmbeddingUnavailable):
-                    raise EmbeddingUnavailable(f"Import paused at {file.name}. {result['error']}") from exc
-                if isinstance(exc, MemoryError) or "out of memory" in str(exc).lower():
-                    raise MemoryError(
-                        f"Import stopped at {file.name}. {result['error']} Free memory and retry."
-                    ) from exc
-                logging.warning("Import failed for %s: %s", file, result["error"])
-            finally:
-                with job_lock:
-                    job["files"].append(result)
-                    if "error" not in result:
-                        job["_pending"].pop(file)
+        processor = embedder()
+        with _indexing(processor):
+            _import_documents(paths, destination, retry, processor)
     except Exception as exc:
         with job_lock:
             job["error"] = str(exc)
     finally:
         with job_lock:
             job.update(running=False, current="")
+
+
+def _import_documents(paths, destination, retry, processor):
+    roots = [paths] if isinstance(paths, Path) else paths
+    selections = retry.items() if retry else ((path, destination) for path in roots)
+    files, skipped = import_entries(selections, FORMATS)
+    with job_lock:
+        job.update(
+            total=len(files),
+            skipped=skipped,
+            _pending={file: folder for file, folder, _ in files},
+        )
+    if not files:
+        raise ValueError("No supported documents to import.")
+
+    for file, folder, scan_error in files:
+        with job_lock:
+            job["current"] = str(file)
+        result = {"path": str(file)}
+        try:
+            if scan_error or not file.is_file():
+                raise ValueError(scan_error or "Source is unavailable.")
+            if folder is not None:
+                validate_folder(folder)
+            check_memory()
+            index = db()
+            result.update(import_file(file, index, processor, publish_lock=model_lock, admission=heavy_work))
+            if result.get("index_status") in {"pending", "running"}:
+                wake_history()
+            if folder is not None:
+                key = index.indexed_path(str(file))
+                result.update(key=key, folder=place_import(index, key, folder))
+            elif "id" in job:
+                result["key"] = index.indexed_path(str(file))
+        except Exception as exc:
+            result["error"] = str(exc) or type(exc).__name__
+            if isinstance(exc, EmbeddingUnavailable):
+                raise EmbeddingUnavailable(f"Import paused at {file.name}. {result['error']}") from exc
+            if isinstance(exc, MemoryError) or "out of memory" in str(exc).lower():
+                raise MemoryError(
+                    f"Import stopped at {file.name}. {result['error']} Free memory and retry."
+                ) from exc
+            logging.warning("Import failed for %s: %s", file, result["error"])
+        finally:
+            with job_lock:
+                job["files"].append(result)
+                if "error" not in result:
+                    job["_pending"].pop(file)
 
 
 @app.post("/api/import/pick")

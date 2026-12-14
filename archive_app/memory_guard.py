@@ -13,6 +13,7 @@ from config import config
 
 MIB = 1024**2
 
+_list_children = None
 if sys.platform == "darwin":
     # macOS charges compressed and Metal allocations to the task's physical footprint.
     # rusage_info_v0 layout from <sys/resource.h>.
@@ -26,8 +27,45 @@ if sys.platform == "darwin":
             ("timestamps", ctypes.c_uint64 * 2),
         ]
 
-    _get_usage = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pid_rusage
+    _libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    _get_usage = _libproc.proc_pid_rusage
     _get_usage.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.POINTER(_MacUsage))
+    _list_children = getattr(_libproc, "proc_listchildpids", None)
+    if _list_children is not None:
+        _list_children.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
+        _list_children.restype = ctypes.c_int
+
+
+def descendants(process):
+    """Account for helpers without scanning the entire Mac process table every 50 ms."""
+    if _list_children is None or not isinstance(process.pid, int):
+        return process.children(recursive=True)
+    result = []
+    stack = [process.pid]
+    seen = {process.pid}
+    buffer = (ctypes.c_int * 128)()
+    while stack:
+        pid = stack.pop()
+        try:
+            count = _list_children(pid, buffer, ctypes.sizeof(buffer))
+            # A full buffer may be truncated. Never return a partial tree on error.
+            if count < 0 or count >= len(buffer):
+                return process.children(recursive=True)
+            for child in buffer[:count]:
+                if child <= 0 or child in seen:
+                    continue
+                try:
+                    candidate = psutil.Process(child)
+                    if candidate.ppid() != pid:
+                        continue
+                except psutil.NoSuchProcess:
+                    continue
+                seen.add(child)
+                result.append(candidate)
+                stack.append(child)
+        except (OSError, psutil.AccessDenied):
+            return process.children(recursive=True)
+    return result
 
 
 def process_bytes(process):
@@ -57,7 +95,7 @@ def check_memory(process=None, *, include_children=False, reserve_extra=0, limit
     process = psutil.Process() if process is None else process
     used = process_bytes(process)
     if include_children:
-        for child in process.children(recursive=True):
+        for child in descendants(process):
             try:
                 used += process_bytes(child)
             except psutil.NoSuchProcess:

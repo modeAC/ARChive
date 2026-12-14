@@ -16,7 +16,8 @@ def _iter_document_chunks(
 ):
     from docling.chunking import HybridChunker
     from docling.datamodel.base_models import ConversionStatus
-    from docling_core.transforms.chunker.tokenizer.huggingface import HuggingFaceTokenizer
+
+    from archive_app.chunk_tokenizer import docling_tokenizer
 
     if max_tokens < 1:
         raise ValueError("max_tokens must be positive")
@@ -30,7 +31,7 @@ def _iter_document_chunks(
         raise ValueError(f"Document conversion was incomplete ({status}).")
     document = conversion.document
     chunker = HybridChunker(
-        tokenizer=HuggingFaceTokenizer(tokenizer=tokenizer, max_tokens=max_tokens),
+        tokenizer=docling_tokenizer(tokenizer, max_tokens),
         merge_peers=merge_peers,
     )
 

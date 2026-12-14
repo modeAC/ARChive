@@ -549,6 +549,29 @@ class Store:
             file_format=None,
         )
 
+    def _capture_unchanged(self, path, index_path, processor, index_intent):
+        """Avoid staging another file when the current revision already owns its bytes."""
+        check_memory()
+        try:
+            with path.open("rb") as source:
+                initial = os.fstat(source.fileno())
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+        except (FileNotFoundError, IsADirectoryError, PermissionError):
+            return None  # Follow the usual capture and error handling path.
+        with self._write() as conn:
+            row = conn.execute(
+                """SELECT d.id FROM documents d JOIN revisions r ON r.id=d.head
+                   WHERE (d.path=? OR d.index_path=? OR d.disk_path=?)
+                     AND r.digest=? AND r.title=d.title""",
+                (str(path), str(index_path or path), self.disk_key(path), digest),
+            ).fetchone()
+            if not row:
+                return None
+            if not path.is_file() or _version(path.stat()) != _version(initial):
+                raise HistoryError(409, "source_changed", "Source changed during capture. Retry the file.")
+            return _append(conn, row["id"], digest, processor, "import",
+                           source_stat=initial, index_intent=index_intent)
+
     def capture_source(
         self, path, processor, operation_id=None, *, index_path=None, qualify=None, limit=None,
         index_intent="rebuild"
@@ -560,6 +583,10 @@ class Store:
                 _, saved = _receipt(conn, operation_id, payload)
                 if saved is not None:
                     return saved
+        if operation_id is None and qualify is None and limit is None and self.path.is_file():
+            unchanged = self._capture_unchanged(path, index_path, processor, index_intent)
+            if unchanged:
+                return unchanged
         with tempfile.TemporaryFile() as stage:
             digest = hashlib.sha256()
             try:

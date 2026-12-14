@@ -6,17 +6,19 @@ import os
 import socket
 import subprocess
 import sys
+from contextlib import contextmanager
+from functools import cache
 from multiprocessing.connection import Connection
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock, Thread
+from threading import Condition, Lock, Thread
 from time import monotonic
 
 import psutil
 
 from archive_app.embedding import Embedder
 from archive_app.index_staging import StagedRows, process_staged
-from archive_app.memory_guard import MIB, check_memory, kill_worker, process_bytes
+from archive_app.memory_guard import MIB, check_memory, descendants, kill_worker, process_bytes
 from config import config
 
 QUERY_TIMEOUT = 45
@@ -39,7 +41,7 @@ def _check_worker_memory(server_pid, worker_pid=None, settings=config):
         return headroom
     worker = psutil.Process(worker_pid)
     used = process_bytes(worker)
-    for child in worker.children(recursive=True):
+    for child in descendants(worker):
         try:
             used += process_bytes(child)
         except psutil.NoSuchProcess:
@@ -53,6 +55,25 @@ def _check_worker_memory(server_pid, worker_pid=None, settings=config):
 
 def _command(fd):
     return [sys.executable, "-m", "archive_app.embedding_worker", str(fd)]
+
+
+@cache
+def _prepare_conversion():
+    """Skip two optional import-time probes in the single-request worker only.
+
+    Docling probes speech recognition hardware and a default Transformers tokenizer.
+    We handle documents with our own tokenizer. Restore normal imports before any
+    conversion so the standard PDF layout and OCR pipeline can load its models.
+    """
+    optional = [name for name in ("torch", "transformers") if name not in sys.modules]
+    try:
+        for name in optional:
+            sys.modules[name] = None
+        import docling_core.transforms.chunker
+        import docling.datamodel.asr_model_specs
+    finally:
+        for name in optional:
+            sys.modules.pop(name, None)
 
 
 def worker_main(fd):
@@ -77,9 +98,11 @@ def worker_main(fd):
             except EOFError:
                 return
             try:
+                if method in {"stage_document", "process_document", "process_documents"}:
+                    _prepare_conversion()
                 if method == "stage_document":
-                    path, destination, uri, key, fingerprint, cache_path = args
-                    process_staged(processor, path, StagedRows(destination), uri, key, fingerprint, cache_path)
+                    path, destination, cache_path = args
+                    process_staged(processor, path, StagedRows(destination), cache_path)
                     channel.send(("result", None))
                     continue
                 if method not in {"process_document", "process_documents", "process_query"}:
@@ -111,8 +134,11 @@ class ManagedEmbedder:
         self._key = "pending:" + hashlib.sha256(repr(settings).encode()).hexdigest()
         self._worker = None
         self._request_deadline = None
-        self._lock = Lock()
+        self._lock = Condition(Lock())
         self._calls = Lock()
+        self._batches = 0
+        self._converted = False
+        self._reloading = False
 
     @property
     def cache_key(self):
@@ -162,6 +188,22 @@ class ManagedEmbedder:
         with self._lock:
             self._stop_locked("off")
 
+    @contextmanager
+    def indexing(self):
+        """Release conversion libraries once all overlapping import jobs finish."""
+        with self._lock:
+            self._batches += 1
+        try:
+            yield
+        finally:
+            # Never interrupt a query or restart a worker the user took offline.
+            with self._calls, self._lock:
+                self._batches -= 1
+                if not self._batches and self._converted and self._state == "ready":
+                    self._stop_locked("loading")
+                    self._start_locked()
+                    self._reloading = self._worker is not None
+
     def _start_locked(self):
         self._state, self._message = "loading", None
         process = channel = None
@@ -187,6 +229,8 @@ class ManagedEmbedder:
     def _stop_locked(self, state, message=None):
         self._state, self._message = state, message
         self._request_deadline = None
+        self._converted = self._reloading = False
+        self._lock.notify_all()
         if self._worker is not None:
             process, channel = self._worker
             self._worker = None
@@ -211,6 +255,8 @@ class ManagedEmbedder:
                             return
                         self._key = message
                         self._state = "ready"
+                        self._reloading = False
+                        self._lock.notify_all()
                         ready = True
                     elif process.poll() is not None:
                         self._stop_locked(
@@ -249,15 +295,22 @@ class ManagedEmbedder:
             return "The embedding model is loading. Try again when it is ready."
         return "The embedding process stopped. Enable embeddings to retry."
 
+    def _require_ready_locked(self):
+        if self._reloading:
+            self._lock.wait_for(lambda: not self._reloading, timeout=QUERY_TIMEOUT)
+        if self._state != "ready":
+            raise EmbeddingUnavailable(self._unavailable_message())
+
     def _call(self, method, *args, **kwargs):
         # Web searches can hold a publication lock. Do not make a save wait behind indexing.
         if not self._calls.acquire(blocking=method != "process_query"):
             raise EmbeddingUnavailable("Embeddings are busy. Try again shortly.")
         try:
             with self._lock:
-                if self._state != "ready":
-                    raise EmbeddingUnavailable(self._unavailable_message())
+                self._require_ready_locked()
                 worker = self._worker
+                if method != "process_query":
+                    self._converted = True
                 timeout = QUERY_TIMEOUT if method == "process_query" else INDEX_TIMEOUT
                 self._request_deadline = monotonic() + timeout
             _, channel = worker
@@ -288,7 +341,13 @@ class ManagedEmbedder:
             self._calls.release()
 
     def stage_document(self, path, stage, uri, key, fingerprint, *, cache_path=None):
-        self._call("stage_document", path, stage.path, uri, key, fingerprint, cache_path)
+        from archive_app.index_staging import prepare_stage
+
+        with self._lock:
+            self._require_ready_locked()
+        prepare_stage(uri, key, fingerprint, cache_path or stage.path)
+        self._call("stage_document", path, stage.path, cache_path)
+        stage.cache_path = cache_path
         return stage
 
     def process_query(self, query):
